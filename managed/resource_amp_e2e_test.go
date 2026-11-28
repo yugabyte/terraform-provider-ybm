@@ -677,7 +677,7 @@ func TestAmpWriterPasswordIsTheClusters(t *testing.T) {
 		mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, withAttrs(parent, map[string]interface{}{"branch_name": "dev"}))
 		devConfig := withAttrs(parent, map[string]interface{}{"branch_name": "dev", "endpoint_name": "rw", "role": "read_write"})
 		_, diags = h.apply("ybm_amp_endpoint", tftypes.Value{}, withAttrs(devConfig, map[string]interface{}{"credentials": creds("Password#123")}))
-		if !strings.Contains(diagText(diags), "Unexpected password") || !strings.Contains(diagText(diags), "shares the password of cluster orders") {
+		if !strings.Contains(diagText(diags), "Unexpected password") || !strings.Contains(diagText(diags), "takes no password on its read_write endpoint") {
 			t.Errorf("%s: a branch's read_write endpoint took its own password: %s", name, diagText(diags))
 		}
 		if declared("dev/rw") {
@@ -697,6 +697,14 @@ func TestAmpWriterPasswordIsTheClusters(t *testing.T) {
 			t.Errorf("%s: replacing the read_write endpoint on main: %s", name, diagText(diags))
 		}
 		requirePlanNoop(t, h, "ybm_amp_endpoint", primary, primaryConfig)
+		// It is not sent again: AMP ignores it now and will come to reject it.
+		writes := sentBodies(h, "POST", testAccountID+"/orders/main/primary")
+		if name == "byoc" {
+			writes = sentBodies(h, "POST", "payments/orders/main/primary")
+		}
+		if len(writes) == 0 || strings.Contains(writes[len(writes)-1], "Password123#") {
+			t.Errorf("%s: the replaced endpoint was declared with a password again: %v", name, writes)
+		}
 	}
 }
 
@@ -721,6 +729,24 @@ func TestAmpWriterPasswordFollowsWhatTheBranchReports(t *testing.T) {
 	if len(diags) != 0 {
 		t.Fatalf("a read_write endpoint with the password its branch requires: %s", diagText(diags))
 	}
+	if diags := h.destroy("ybm_amp_endpoint", dev); hasErrors(diags) {
+		t.Fatal(diagText(diags))
+	}
+
+	// An endpoint that was given a password its branch does not take, as before this check, would
+	// be refused when it is replaced. So the password can be removed from it, which only drops it
+	// from state; on main it still cannot.
+	withPassword := withAttrs(devConfig, map[string]interface{}{"credentials": creds("Password#123")})
+	dev = mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, withPassword)
+	h.fake.mu.Lock()
+	h.fake.passwordOnEveryWriter = false
+	h.fake.mu.Unlock()
+	requirePlanNoop(t, h, "ybm_amp_endpoint", dev, withPassword)
+	dev, diags = h.apply("ybm_amp_endpoint", dev, devConfig)
+	if len(diags) != 0 {
+		t.Fatalf("removing the password of a branch's read_write endpoint: %s", diagText(diags))
+	}
+	requirePlanNoop(t, h, "ybm_amp_endpoint", dev, devConfig)
 	if diags := h.destroy("ybm_amp_endpoint", dev); hasErrors(diags) {
 		t.Fatal(diagText(diags))
 	}

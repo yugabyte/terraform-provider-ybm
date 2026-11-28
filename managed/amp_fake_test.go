@@ -558,8 +558,8 @@ func (h *tfHarness) apply(name string, prior tftypes.Value, config map[string]in
 	}
 	state, _ := resp.NewState.Unmarshal(typ)
 	h.requireConsistent(name, p.planned, state)
-	// Only warnings are left.
-	return state, resp.Diagnostics
+	// Only warnings are left, the plan's and the apply's.
+	return state, append(p.diags, resp.Diagnostics...)
 }
 
 // requireConsistent fails the test where Terraform would fail the apply with "Provider produced

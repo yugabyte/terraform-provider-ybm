@@ -30,8 +30,9 @@ func (r *resourceAmpEndpoint) Schema(_ context.Context, _ resource.SchemaRequest
 	attributes["credentials"] = ampCredentialsAttribute(
 		"The credentials of a read_write endpoint. The password belongs to the cluster, not to the endpoint: the cluster's first read_write " +
 			"endpoint, the one on main, sets it, and every branch forked from main and every endpoint shares it. " +
-			"So set a password on the read_write endpoint on main and on no other endpoint: one on the read_write endpoint of a " +
-			"ybm_amp_branch is refused, since it would not be applied, and a read_only endpoint takes none.")
+			"So set a password on the read_write endpoint on main. Each branch reports whether its read_write endpoint needs one: " +
+			"where it needs none, a password on the read_write endpoint of a ybm_amp_branch is refused, since it would not be applied. " +
+			"A read_only endpoint takes none.")
 	attributes["pg_settings"] = ampPgSettingsAttribute("PostgreSQL settings of the endpoint, such as work_mem. A key set here overrides the same key in its branch's settings.")
 	attributes["branch_name"] = schema.StringAttribute{
 		Description:   "The name of the branch the endpoint serves. Defaults to main. Changing it forces a new endpoint.",
@@ -158,9 +159,13 @@ func (r resourceAmpEndpoint) Create(ctx context.Context, req resource.CreateRequ
 			resp.Diagnostics.AddError("Unable to create endpoint "+endpointName, err.Error())
 			return
 		}
-		resp.Diagnostics.Append(checkAmpWriterPassword(snap, scope.pool(), clusterName, branchName, config.Password != "")...)
+		send, diags := checkAmpWriterPassword(snap, scope.pool(), clusterName, branchName, config.Password != "")
+		resp.Diagnostics.Append(diags...)
 		if resp.Diagnostics.HasError() {
 			return
+		}
+		if !send {
+			config.Password = ""
 		}
 	}
 	endpointPath := ampEndpointPath(scope.pool(), clusterName, branchName, endpointName)
@@ -204,30 +209,31 @@ func ampBranchPasswordRequired(snap []ampEnvironmentResources, pool, clusterName
 
 // checkAmpWriterPassword checks a new read_write endpoint's password against what its branch
 // needs, so that the password in state is one the endpoint accepts. AMP ignores a password on a
-// read_write endpoint that does not set one, and rejects the endpoint that must set one and has
-// none only after it is declared.
-func checkAmpWriterPassword(snap []ampEnvironmentResources, pool, clusterName, branchName string, hasPassword bool) diag.Diagnostics {
-	var diags diag.Diagnostics
+// read_write endpoint that does not set one, and will come to reject it; it rejects the endpoint
+// that must set one and has none only after it is declared. send is whether the configured
+// password goes into the endpoint's spec.
+func checkAmpWriterPassword(snap []ampEnvironmentResources, pool, clusterName, branchName string, hasPassword bool) (send bool, diags diag.Diagnostics) {
 	required, reported := ampBranchPasswordRequired(snap, pool, clusterName, branchName)
 	switch {
 	case !reported:
+		// Nothing to go by, so the password is sent as configured.
+		return hasPassword, diags
 	case required && !hasPassword:
 		diags.AddAttributeError(path.Root("credentials"), "Password required",
-			fmt.Sprintf("Branch %s of cluster %s has no password yet, so its read_write endpoint sets it. Set credentials.password. "+
-				"Branches forked from it and their endpoints share that password.", branchName, clusterName))
+			fmt.Sprintf("Branch %s of cluster %s requires a password on its read_write endpoint. Set credentials.password.", branchName, clusterName))
 	case !required && hasPassword && branchName != ampDefaultBranch:
 		diags.AddAttributeError(path.Root("credentials").AtName("password"), "Unexpected password",
-			fmt.Sprintf("Branch %s shares the password of cluster %s, which the read_write endpoint on %s set. "+
-				"A password on this endpoint would not be applied. Remove credentials, and connect with the cluster's password.",
+			fmt.Sprintf("Branch %s of cluster %s takes no password on its read_write endpoint: it shares the cluster's password, which the "+
+				"read_write endpoint on %s sets. A password on this endpoint would not be applied. Remove credentials, and connect with the cluster's password.",
 				branchName, clusterName, ampDefaultBranch))
 	case !required && hasPassword:
 		// As when the read_write endpoint on main is replaced: its configuration still has the
-		// password the first one set.
+		// password the first one set. It stays in state and is not sent again.
 		diags.AddAttributeWarning(path.Root("credentials").AtName("password"), "Password is only recorded",
 			fmt.Sprintf("Cluster %s already has a password, set by an earlier read_write endpoint, and passwords cannot be changed yet. "+
-				"This password is only stored in state. Make sure it is the cluster's current password.", clusterName))
+				"This password is not sent, only stored in state. Make sure it is the cluster's current password.", clusterName))
 	}
-	return diags
+	return required && hasPassword, diags
 }
 
 func resourceAmpEndpointRead(ctx context.Context, scope ampScope, prior AmpEndpoint) (endpoint AmpEndpoint, found bool, err error) {
