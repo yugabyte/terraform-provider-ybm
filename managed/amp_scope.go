@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 	retry "github.com/sethvargo/go-retry"
@@ -282,12 +283,17 @@ func ampResourceProgress(desired []ampResource, observed []ampObserved, kind, na
 	return true, "", nil
 }
 
-// ampPoll calls check until it reports nothing left to wait on. A transient API error is retried
-// like a wait; any other error stops the poll at once.
+// ampPoll calls check until it reports nothing left to wait on, for as long as an AMP operation
+// may take. A transient API error is retried like a wait; any other error stops the poll at once.
 func ampPoll(ctx context.Context, what string, check func(context.Context) (waitingOn string, err error)) error {
+	return ampPollFor(ctx, ampOperationTimeout, what, check)
+}
+
+// ampPollFor is ampPoll with its own limit on the wait.
+func ampPollFor(ctx context.Context, timeout time.Duration, what string, check func(context.Context) (waitingOn string, err error)) error {
 	var terminal error
 	last := "no response yet"
-	retryPolicy := retry.WithMaxDuration(ampOperationTimeout, retry.NewConstant(ampPollInterval))
+	retryPolicy := retry.WithMaxDuration(timeout, retry.NewConstant(ampPollInterval))
 	err := retry.Do(ctx, retryPolicy, func(ctx context.Context) error {
 		waitingOn, err := check(ctx)
 		switch {
@@ -312,7 +318,7 @@ func ampPoll(ctx context.Context, what string, check func(context.Context) (wait
 	case ctx.Err() != nil:
 		return fmt.Errorf("stopped waiting for %s: %v", what, ctx.Err())
 	}
-	return fmt.Errorf("timed out after %v waiting for %s; last status: %s", ampOperationTimeout, what, last)
+	return fmt.Errorf("timed out after %v waiting for %s; last status: %s", timeout, what, last)
 }
 
 // waitForAmp polls until every target has converged.

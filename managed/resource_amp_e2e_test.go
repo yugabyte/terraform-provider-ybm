@@ -456,6 +456,9 @@ func TestByocEnvironment(t *testing.T) {
 	if attrString(t, env, "environment_id") != "acme-prod" || attrString(t, env, "agent_api_key") != "key-acme-prod" {
 		t.Errorf("environment = %v", env)
 	}
+	if attrString(t, env, "environment_uuid") != "uuid-acme-prod" {
+		t.Errorf("environment_uuid = %q", attrString(t, env, "environment_uuid"))
+	}
 
 	// The agent reports its own region and placement when it enrolls, which replaces nothing.
 	h.fake.mu.Lock()
@@ -467,6 +470,14 @@ func TestByocEnvironment(t *testing.T) {
 	}
 	requirePlanNoop(t, h, "ybm_amp_byoc_environment", env, config)
 
+	// Placement is only taken at registration, so another one is refused rather than recorded in
+	// state alone. Leaving it out keeps the registered one, and a new environment takes a new one.
+	requirePlanError(t, h, "ybm_amp_byoc_environment", env, withAttrs(config, map[string]interface{}{"placement": "cloud"}), "Placement cannot be changed")
+	requirePlanNoop(t, h, "ybm_amp_byoc_environment", env, map[string]interface{}{"name": "Acme Prod"})
+	if p := h.plan("ybm_amp_byoc_environment", env, map[string]interface{}{"name": "acme-staging", "placement": "cloud"}); hasErrors(p.diags) || !p.requiresReplace {
+		t.Errorf("a new environment with another placement: replace = %v, %s", p.requiresReplace, diagText(p.diags))
+	}
+
 	// A name that derives the same ID, as after an import, is not a replacement; another name is.
 	for name, replace := range map[string]bool{"acme-prod": false, "ACME PROD": false, "acme-staging": true} {
 		p := h.plan("ybm_amp_byoc_environment", env, withAttrs(config, map[string]interface{}{"name": name}))
@@ -474,8 +485,13 @@ func TestByocEnvironment(t *testing.T) {
 			t.Errorf("renaming to %q: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
 		}
 	}
+	// An import reads the placement the environment has now, and the UUID.
 	imported := h.read("ybm_amp_byoc_environment", tfObject(t, h.resourceType("ybm_amp_byoc_environment"), map[string]interface{}{"environment_id": "acme-prod"}))
-	state := mustApply(t, h, "ybm_amp_byoc_environment", imported, config)
+	if attrString(t, imported, "environment_uuid") != "uuid-acme-prod" || attrString(t, imported, "placement") != "cloud" {
+		t.Errorf("imported environment = %v", imported)
+	}
+	requirePlanError(t, h, "ybm_amp_byoc_environment", imported, config, "Placement cannot be changed")
+	state := mustApply(t, h, "ybm_amp_byoc_environment", imported, map[string]interface{}{"name": "Acme Prod", "placement": "cloud"})
 	if attrString(t, state, "name") != "Acme Prod" || attrString(t, state, "environment_id") != "acme-prod" {
 		t.Errorf("imported environment = %v", state)
 	}
@@ -498,6 +514,9 @@ func TestByocStoragePoolsAndClusters(t *testing.T) {
 		t.Errorf("pool = %v", pool)
 	}
 	requirePlanNoop(t, h, "ybm_amp_byoc_storage_pool", pool, poolConfig)
+	// The owner is always the account, so it is not configurable.
+	requirePlanError(t, h, "ybm_amp_byoc_storage_pool", tftypes.NewValue(h.resourceType("ybm_amp_byoc_storage_pool"), nil),
+		withAttrs(poolConfig, map[string]interface{}{"owner_user_id": "11111111-2222-3333-4444-555555555555"}), "Read-Only")
 
 	// A cluster in a pool that does not exist fails, and points at ybm_amp_byoc_storage_pool.
 	if _, diags := h.apply("ybm_amp_byoc_cluster", tftypes.Value{}, map[string]interface{}{
@@ -787,6 +806,30 @@ func TestAmpWriterPasswordFollowsWhatTheBranchReports(t *testing.T) {
 		if diags := h.destroy("ybm_amp_endpoint", state); hasErrors(diags) {
 			t.Fatal(diagText(diags))
 		}
+	}
+}
+
+// An environment whose agent was never installed fails the apply after a short wait, with what to
+// do about it, and nothing is declared in it.
+func TestByocResourcesFailWhenTheAgentNeverEnrolls(t *testing.T) {
+	h := newTfHarness(t)
+	byocEnvironmentReadyTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { byocEnvironmentReadyTimeout = 10 * time.Minute })
+	h.fake.addByocEnv("fresh", "PENDING")
+
+	for name, config := range map[string]map[string]interface{}{
+		"ybm_amp_byoc_storage_pool": {"environment_id": "fresh", "name": "payments"},
+		"ybm_amp_byoc_cluster":      {"environment_id": "fresh", "storage_pool": "payments", "cluster_name": "orders"},
+	} {
+		_, diags := h.apply(name, tftypes.Value{}, config)
+		for _, want := range []string{"timed out after 20ms", "fresh is PENDING", "install_hint"} {
+			if !strings.Contains(diagText(diags), want) {
+				t.Errorf("%s in a PENDING environment: want %q in: %s", name, want, diagText(diags))
+			}
+		}
+	}
+	if desired := h.fake.byoc["fresh"].desired; len(desired) != 0 {
+		t.Errorf("resources were declared in an environment without an agent: %v", desiredNames(desired))
 	}
 }
 

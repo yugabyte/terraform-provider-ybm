@@ -99,6 +99,11 @@ func fakeDesiredVersion(desired []ampResource) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// fakeUUID stands for the UUID YCP gives an environment next to the ID derived from its name.
+func fakeUUID(environmentId string) string {
+	return "uuid-" + environmentId
+}
+
 func fakeID(name string) string {
 	return "id-" + strings.ReplaceAll(name, "/", "-")
 }
@@ -286,7 +291,7 @@ func (f *fakeYcp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.byoc[id] = &fakeByocEnv{state: "PENDING", placement: placement}
 		f.write(w, http.StatusCreated, map[string]interface{}{
-			"environment": map[string]interface{}{"id": id, "state": "PENDING", "placement": placement},
+			"environment": map[string]interface{}{"uuid": fakeUUID(id), "id": id, "state": "PENDING", "placement": placement},
 			"api_key":     "key-" + id, "install_hint": "helm upgrade --install",
 		})
 	case strings.HasPrefix(route, "/environments/"):
@@ -300,7 +305,7 @@ func (f *fakeYcp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch {
 		case sub == "" && r.Method == http.MethodGet:
-			f.write(w, http.StatusOK, map[string]interface{}{"id": id, "state": env.state, "region": env.region, "placement": env.placement,
+			f.write(w, http.StatusOK, map[string]interface{}{"uuid": fakeUUID(id), "id": id, "state": env.state, "region": env.region, "placement": env.placement,
 				"resources": f.observed("byoc:"+id, env.desired)})
 		case sub == "" && r.Method == http.MethodDelete:
 			env.state = byocEnvironmentDeregistered

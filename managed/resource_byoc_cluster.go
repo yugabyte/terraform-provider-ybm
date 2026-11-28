@@ -200,11 +200,18 @@ func mustMarshal(v interface{}) json.RawMessage {
 	return b
 }
 
+// byocEnvironmentReadyTimeout is how long a resource waits for its environment's agent to enroll.
+// It is far shorter than an AMP operation may take: an agent installed in the same apply enrolls
+// within minutes, and one that was never installed should fail the apply, not hold it for an hour.
+// A var so tests can time out without waiting.
+var byocEnvironmentReadyTimeout = 10 * time.Minute
+
 // waitForActiveByocEnvironment waits for the environment's agent to enroll, so the environment,
 // the agent's install and the cluster can all come from one apply. It fails at once for an
-// environment whose agent will never act on desired state.
+// environment whose agent will never act on desired state, and after byocEnvironmentReadyTimeout
+// for one whose agent has not enrolled.
 func waitForActiveByocEnvironment(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, environmentId string) error {
-	return ampPoll(ctx, "environment "+environmentId+" to become READY", func(ctx context.Context) (string, error) {
+	return ampPollFor(ctx, byocEnvironmentReadyTimeout, "environment "+environmentId+" to become READY", func(ctx context.Context) (string, error) {
 		env, err := getByocEnvironment(ctx, apiClient, accountId, environmentId)
 		if err != nil {
 			return "", err
@@ -213,7 +220,8 @@ func waitForActiveByocEnvironment(ctx context.Context, apiClient *openapiclient.
 			return "", fmt.Errorf("environment %s is %s: %s", environmentId, env.State, reason)
 		}
 		if env.State != byocEnvironmentReady {
-			return fmt.Sprintf("environment %s is %s; install its agent with the environment's install_hint", environmentId, env.State), nil
+			return fmt.Sprintf("environment %s is %s, so its agent has not enrolled yet. Install the agent with the environment's install_hint, "+
+				"or make this resource depend on the one that installs it, and apply again", environmentId, env.State), nil
 		}
 		return "", nil
 	})
