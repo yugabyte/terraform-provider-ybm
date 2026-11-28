@@ -62,8 +62,10 @@ func (r *resourceByocEnvironment) Schema(_ context.Context, _ resource.SchemaReq
 				Computed:    true,
 			},
 			"placement": schema.StringAttribute{
-				Description: "Where the environment runs, which the install command passes to the agent. Defaults to cloud. " +
-					"It is set when the environment is registered and cannot be changed afterwards.",
+				Description: "Where the environment runs. Defaults to cloud. The environment is registered with it, and install_hint passes it " +
+					"to the agent; once the agent enrolls, the environment has the placement its agent was installed with. " +
+					"So a change here reaches a registered environment only when its agent is installed again with the new value, " +
+					"as when the agent's install reads this attribute.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
@@ -117,9 +119,9 @@ func byocEnvironmentID(name string) string {
 }
 
 // ModifyPlan replaces the environment only for a name that derives another ID, since a
-// replacement revokes the agent's key and the old name stays claimed. It refuses a change of
-// placement, which YCP only takes at registration: applying it would change the state and nothing
-// else.
+// replacement revokes the agent's key and the old name stays claimed. It warns about a change of
+// placement: YCP takes one at registration and afterwards from the agent's enrollment, so the apply
+// only records it, and the environment changes when its agent is installed again with it.
 func (r resourceByocEnvironment) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
@@ -138,10 +140,11 @@ func (r resourceByocEnvironment) ModifyPlan(ctx context.Context, req resource.Mo
 		return
 	}
 	if known(placement.IsNull(), placement.IsUnknown()) && !registeredPlacement.IsNull() && !placement.Equal(registeredPlacement) {
-		resp.Diagnostics.AddAttributeError(path.Root("placement"), "Placement cannot be changed",
-			fmt.Sprintf("Environment %s has placement %q, which is set when the environment is registered and cannot be changed to %q. "+
-				"Set placement back to %q or remove it. To use another placement, register a new environment under another name.",
-				environmentId.ValueString(), registeredPlacement.ValueString(), placement.ValueString(), registeredPlacement.ValueString()))
+		resp.Diagnostics.AddAttributeWarning(path.Root("placement"), "Placement changes with the agent",
+			fmt.Sprintf("Environment %s is already registered, and it has the placement its agent was installed with. "+
+				"Changing placement from %q to %q here is only recorded: the environment changes when its agent is installed again "+
+				"with the new placement, as when the agent's install reads this attribute.",
+				environmentId.ValueString(), registeredPlacement.ValueString(), placement.ValueString()))
 	}
 }
 
@@ -285,8 +288,8 @@ func (r resourceByocEnvironment) Read(ctx context.Context, req resource.ReadRequ
 	resp.Diagnostics.Append(resp.State.Set(ctx, &newState)...)
 }
 
-// Update records a name that derives the same ID and refreshes the computed attributes. Nothing
-// else can change in place: ModifyPlan refuses another placement.
+// Update records a name that derives the same ID and a placement, which reaches the environment
+// through its agent's install (see ModifyPlan), and refreshes the computed attributes.
 func (r resourceByocEnvironment) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, state ByocEnvironment
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)

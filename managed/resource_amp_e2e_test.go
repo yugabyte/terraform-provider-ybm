@@ -470,11 +470,15 @@ func TestByocEnvironment(t *testing.T) {
 	}
 	requirePlanNoop(t, h, "ybm_amp_byoc_environment", env, config)
 
-	// Placement is only taken at registration, so another one is refused rather than recorded in
-	// state alone. Leaving it out keeps the registered one, and a new environment takes a new one.
-	requirePlanError(t, h, "ybm_amp_byoc_environment", env, withAttrs(config, map[string]interface{}{"placement": "cloud"}), "Placement cannot be changed")
+	// A registered environment has the placement its agent was installed with, so another one here
+	// is only recorded, in place, and the plan says so. Leaving it out keeps the configured one, and
+	// a new environment is registered with a new one without the warning.
+	p := h.plan("ybm_amp_byoc_environment", env, withAttrs(config, map[string]interface{}{"placement": "cloud"}))
+	if hasErrors(p.diags) || p.requiresReplace || !strings.Contains(diagText(p.diags), "Placement changes with the agent") {
+		t.Errorf("another placement: replace = %v, %s", p.requiresReplace, diagText(p.diags))
+	}
 	requirePlanNoop(t, h, "ybm_amp_byoc_environment", env, map[string]interface{}{"name": "Acme Prod"})
-	if p := h.plan("ybm_amp_byoc_environment", env, map[string]interface{}{"name": "acme-staging", "placement": "cloud"}); hasErrors(p.diags) || !p.requiresReplace {
+	if p := h.plan("ybm_amp_byoc_environment", env, map[string]interface{}{"name": "acme-staging", "placement": "cloud"}); len(p.diags) != 0 || !p.requiresReplace {
 		t.Errorf("a new environment with another placement: replace = %v, %s", p.requiresReplace, diagText(p.diags))
 	}
 
@@ -485,14 +489,14 @@ func TestByocEnvironment(t *testing.T) {
 			t.Errorf("renaming to %q: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
 		}
 	}
-	// An import reads the placement the environment has now, and the UUID.
+	// An import reads the UUID, and the placement the agent reported. The environment comes back
+	// under its original configuration, with the placement it was registered with.
 	imported := h.read("ybm_amp_byoc_environment", tfObject(t, h.resourceType("ybm_amp_byoc_environment"), map[string]interface{}{"environment_id": "acme-prod"}))
 	if attrString(t, imported, "environment_uuid") != "uuid-acme-prod" || attrString(t, imported, "placement") != "cloud" {
 		t.Errorf("imported environment = %v", imported)
 	}
-	requirePlanError(t, h, "ybm_amp_byoc_environment", imported, config, "Placement cannot be changed")
-	state := mustApply(t, h, "ybm_amp_byoc_environment", imported, map[string]interface{}{"name": "Acme Prod", "placement": "cloud"})
-	if attrString(t, state, "name") != "Acme Prod" || attrString(t, state, "environment_id") != "acme-prod" {
+	state := mustApply(t, h, "ybm_amp_byoc_environment", imported, config)
+	if attrString(t, state, "name") != "Acme Prod" || attrString(t, state, "environment_id") != "acme-prod" || attrString(t, state, "placement") != "onprem" {
 		t.Errorf("imported environment = %v", state)
 	}
 
@@ -830,6 +834,13 @@ func TestByocResourcesFailWhenTheAgentNeverEnrolls(t *testing.T) {
 	}
 	if desired := h.fake.byoc["fresh"].desired; len(desired) != 0 {
 		t.Errorf("resources were declared in an environment without an agent: %v", desiredNames(desired))
+	}
+
+	// An agent that has enrolled is not reported as missing.
+	h.fake.setByocState("fresh", "ATTESTING")
+	_, diags := h.apply("ybm_amp_byoc_storage_pool", tftypes.Value{}, map[string]interface{}{"environment_id": "fresh", "name": "payments"})
+	if !strings.Contains(diagText(diags), "fresh is ATTESTING, not READY") || strings.Contains(diagText(diags), "install_hint") {
+		t.Errorf("a storage pool in an ATTESTING environment: %s", diagText(diags))
 	}
 }
 

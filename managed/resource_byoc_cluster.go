@@ -27,7 +27,10 @@ import (
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
 
-const byocEnvironmentReady = "READY"
+const (
+	byocEnvironmentPending = "PENDING"
+	byocEnvironmentReady   = "READY"
+)
 
 // Environment states in which the agent will never act on desired state.
 var byocInactiveStates = map[string]string{
@@ -219,9 +222,13 @@ func waitForActiveByocEnvironment(ctx context.Context, apiClient *openapiclient.
 		if reason, inactive := byocInactiveStates[env.State]; inactive {
 			return "", fmt.Errorf("environment %s is %s: %s", environmentId, env.State, reason)
 		}
-		if env.State != byocEnvironmentReady {
-			return fmt.Sprintf("environment %s is %s, so its agent has not enrolled yet. Install the agent with the environment's install_hint, "+
+		if env.State == byocEnvironmentPending {
+			return fmt.Sprintf("environment %s is %s, so its agent has not enrolled. Install the agent with the environment's install_hint, "+
 				"or make this resource depend on the one that installs it, and apply again", environmentId, env.State), nil
+		}
+		if env.State != byocEnvironmentReady {
+			return fmt.Sprintf("environment %s is %s, not %s: its agent has enrolled and the environment is not ready for clusters yet. "+
+				"Check the environment, and apply again once it is %s", environmentId, env.State, byocEnvironmentReady, byocEnvironmentReady), nil
 		}
 		return "", nil
 	})
