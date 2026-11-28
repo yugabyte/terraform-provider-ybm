@@ -37,6 +37,15 @@ type fakeYcp struct {
 	// afterWrite, when set, runs after each desired-state write with the lock held, as another
 	// client would change it.
 	afterWrite func(f *fakeYcp)
+	// passwordSet holds the clusters whose password has been set, by a read_write endpoint on main
+	// declared with one. As in AMP, it stays set when that endpoint is deleted.
+	passwordSet map[string]bool
+	// passwordOnEveryWriter makes every branch report that its read_write endpoint must carry a
+	// password, as an AMP controller that predates shared passwords does.
+	passwordOnEveryWriter bool
+	// noPasswordRequired makes branches report nothing about passwords, as an agent that predates
+	// the attribute does.
+	noPasswordRequired bool
 }
 
 type fakeByocEnv struct {
@@ -47,7 +56,7 @@ type fakeByocEnv struct {
 }
 
 func newFakeYcp() *fakeYcp {
-	return &fakeYcp{managed: map[string][]ampResource{}, byoc: map[string]*fakeByocEnv{}}
+	return &fakeYcp{managed: map[string][]ampResource{}, byoc: map[string]*fakeByocEnv{}, passwordSet: map[string]bool{}}
 }
 
 func (f *fakeYcp) addByocEnv(id, state string) {
@@ -137,6 +146,56 @@ func fakeObserved(desired []ampResource) []ampObserved {
 	return observed
 }
 
+// notePasswords records the clusters of a scope (a region or a BYOC environment) whose password a
+// read_write endpoint on main sets, and forgets the clusters that are gone.
+func (f *fakeYcp) notePasswords(scope string, desired []ampResource) {
+	for key := range f.passwordSet {
+		if cluster, ok := strings.CutPrefix(key, scope+"|"); ok {
+			if _, declared := findAmpDesired(desired, ampKindCluster, cluster); !declared {
+				delete(f.passwordSet, key)
+			}
+		}
+	}
+	for _, r := range desired {
+		branch, _, ok := cutLast(r.Name)
+		cluster, branchName, _ := cutLast(branch)
+		if r.Kind != ampKindEndpoint || !ok || branchName != ampDefaultBranch {
+			continue
+		}
+		var spec ampEndpointSpec
+		if json.Unmarshal(r.Spec, &spec) == nil && spec.Role == ampRoleReadWrite && spec.Password != "" {
+			f.passwordSet[scope+"|"+cluster] = true
+		}
+	}
+}
+
+// cutLast splits a resource path at its last slash.
+func cutLast(name string) (parent, leaf string, ok bool) {
+	i := strings.LastIndex(name, "/")
+	if i < 0 {
+		return "", name, false
+	}
+	return name[:i], name[i+1:], true
+}
+
+// observed is fakeObserved plus what each branch reports about its password: main needs one until
+// the cluster's is set, and a fork shares the cluster's.
+func (f *fakeYcp) observed(scope string, desired []ampResource) []ampObserved {
+	observed := fakeObserved(desired)
+	if f.noPasswordRequired {
+		return observed
+	}
+	for _, o := range observed {
+		if o.Kind != ampKindBranch {
+			continue
+		}
+		cluster, branchName, _ := cutLast(strings.TrimPrefix(o.ID, ampKindBranch+"/"))
+		required := f.passwordOnEveryWriter || (branchName == ampDefaultBranch && !f.passwordSet[scope+"|"+cluster])
+		o.Attrs["password_required"] = strconv.FormatBool(required)
+	}
+	return observed
+}
+
 func copyResources(in []ampResource) []ampResource {
 	out := make([]ampResource, len(in))
 	copy(out, in)
@@ -216,7 +275,7 @@ func (f *fakeYcp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case sub == "" && r.Method == http.MethodGet:
 			f.write(w, http.StatusOK, map[string]interface{}{"id": id, "state": env.state, "region": env.region, "placement": env.placement,
-				"resources": fakeObserved(env.desired)})
+				"resources": f.observed("byoc:"+id, env.desired)})
 		case sub == "" && r.Method == http.MethodDelete:
 			env.state = byocEnvironmentDeregistered
 			f.write(w, http.StatusNoContent, nil)
@@ -229,6 +288,7 @@ func (f *fakeYcp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = json.Unmarshal(body, &req)
 			bumpGenerations(env.desired, req.Resources)
 			env.desired = req.Resources
+			f.notePasswords("byoc:"+id, env.desired)
 			if f.afterWrite != nil {
 				f.afterWrite(f)
 			}
@@ -251,7 +311,7 @@ func (f *fakeYcp) serveManaged(w http.ResponseWriter, r *http.Request, body []by
 		envs := []ampEnvironmentResources{}
 		for _, region := range regions {
 			envs = append(envs, ampEnvironmentResources{EnvironmentID: "managed-" + region, Region: region,
-				Desired: f.managed[region], Observed: fakeObserved(f.managed[region])})
+				Desired: f.managed[region], Observed: f.observed("managed:"+region, f.managed[region])})
 		}
 		f.write(w, http.StatusOK, map[string]interface{}{"environments": envs})
 		return
@@ -277,6 +337,7 @@ func (f *fakeYcp) serveManaged(w http.ResponseWriter, r *http.Request, body []by
 		}
 		bumpGenerations(before, after)
 		f.managed[region.Region] = after
+		f.notePasswords("managed:"+region.Region, after)
 	}
 	if f.afterWrite != nil {
 		f.afterWrite(f)
@@ -473,7 +534,8 @@ func (h *tfHarness) plan(name string, prior tftypes.Value, config map[string]int
 	return res
 }
 
-// apply plans and applies a create or update and returns the new state.
+// apply plans and applies a create or update and returns the new state, with the errors that
+// stopped it or the warnings it gave.
 func (h *tfHarness) apply(name string, prior tftypes.Value, config map[string]interface{}) (tftypes.Value, []*tfprotov6.Diagnostic) {
 	h.t.Helper()
 	typ := h.resourceType(name)
@@ -496,7 +558,8 @@ func (h *tfHarness) apply(name string, prior tftypes.Value, config map[string]in
 	}
 	state, _ := resp.NewState.Unmarshal(typ)
 	h.requireConsistent(name, p.planned, state)
-	return state, nil
+	// Only warnings are left.
+	return state, resp.Diagnostics
 }
 
 // requireConsistent fails the test where Terraform would fail the apply with "Provider produced
