@@ -250,8 +250,8 @@ func TestByocDesiredChangeConflictIsNotRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := scope.apply(context.Background(), "", ampIntentCreate, items)
-	if !isYcpConflict(err) || !strings.Contains(err.Error(), "already exists") {
-		t.Fatalf("err = %v", err)
+	if !isYcpConflict(err) || err.Error() != "HTTP 409: cluster pool/orders already exists" {
+		t.Fatalf("err = %v, want the change's own error", err)
 	}
 	if got := len(desiredWrites(fake)); got != 1 {
 		t.Errorf("writes = %d, want only the first create", got)

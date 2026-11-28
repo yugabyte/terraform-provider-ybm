@@ -138,9 +138,10 @@ const (
 // A var so tests can retry without waiting.
 var byocDesiredConflictBackoff = 250 * time.Millisecond
 
-// isYcpConflict reports whether YCP refused a desired-state replace because of another writer: the
-// set is no longer at the version sent (VERSION_CONFLICT), or the write lost a database conflict and
-// was rolled back (CONCURRENT_UPDATE). Nothing was written in either case.
+// isYcpConflict reports whether the error is a 409. From a desired-state replace it means another
+// writer got in first: the set is no longer at the version sent (VERSION_CONFLICT), or the write
+// lost a database conflict and was rolled back (CONCURRENT_UPDATE). Nothing was written in either
+// case. A 409 from anywhere else, such as a create of what already exists, is not that.
 func isYcpConflict(err error) bool {
 	var apiErr *ycpError
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict
@@ -158,7 +159,12 @@ func updateByocDesired(ctx context.Context, apiClient *openapiclient.APIClient, 
 	backoff := retry.WithMaxRetries(byocDesiredConflictRetries,
 		retry.WithCappedDuration(byocDesiredConflictMaxBackoff,
 			retry.WithJitterPercent(20, retry.NewExponential(byocDesiredConflictBackoff))))
+	// The last write YCP refused. Only that is redone and reported as a conflict with another
+	// writer: a 409 the change itself returns, such as a create of what already exists, is the
+	// caller's answer and goes back as it is.
+	var refused error
 	err := retry.Do(ctx, backoff, func(ctx context.Context) error {
+		refused = nil
 		current, err := readByocDesired(ctx, apiClient, accountId, environmentId)
 		if err != nil {
 			return err
@@ -169,12 +175,14 @@ func updateByocDesired(ctx context.Context, apiClient *openapiclient.APIClient, 
 		}
 		err = setByocDesired(ctx, apiClient, accountId, environmentId, desired, current.Version)
 		if isYcpConflict(err) {
+			refused = err
 			tflog.Debug(ctx, "The desired state of environment "+environmentId+" changed during the write; retrying: "+err.Error())
 			return retry.RetryableError(err)
 		}
 		return err
 	})
-	if isYcpConflict(err) {
+	// Out of retries; a cancelled apply is reported as that.
+	if refused != nil && err == refused {
 		return &ycpError{StatusCode: http.StatusConflict, Message: fmt.Sprintf(
 			"the desired state of environment %s kept changing while it was written (%d attempts), so nothing was written; "+
 				"another client is writing to the environment, apply again once it is done. Last response: %v",

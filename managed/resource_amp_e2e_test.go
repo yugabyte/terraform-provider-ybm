@@ -597,8 +597,9 @@ func TestByocStoragePoolsAndClusters(t *testing.T) {
 	if strings.Join(left, ",") != "storage-pool:payments" {
 		t.Errorf("desired state after destroying everything: %v", left)
 	}
-	if _, diags := h.apply("ybm_amp_byoc_storage_pool", tftypes.Value{}, poolConfig); !strings.Contains(diagText(diags), "import it") {
-		t.Errorf("an existing pool was adopted: %s", diagText(diags))
+	if _, diags := h.apply("ybm_amp_byoc_storage_pool", tftypes.Value{}, poolConfig); !strings.Contains(diagText(diags), "import it") ||
+		strings.Contains(diagText(diags), "kept changing") {
+		t.Errorf("an existing pool was adopted, or reported as a conflict with another writer: %s", diagText(diags))
 	}
 	imported := h.read("ybm_amp_byoc_storage_pool", tfObject(t, h.resourceType("ybm_amp_byoc_storage_pool"), map[string]interface{}{"environment_id": "acme", "name": "payments"}))
 	requirePlanNoop(t, h, "ybm_amp_byoc_storage_pool", imported, poolConfig)
