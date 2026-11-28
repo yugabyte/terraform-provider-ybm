@@ -7,10 +7,12 @@ package managed
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -21,6 +23,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
+	retry "github.com/sethvargo/go-retry"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
 
@@ -80,24 +83,37 @@ func byocDesiredPath(environmentId string) string {
 	return "/environments/" + url.PathEscape(environmentId) + "/desired"
 }
 
-func getByocDesired(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, environmentId string) ([]ampResource, error) {
+// byocDesiredState is an environment's desired state as YCP returned it.
+type byocDesiredState struct {
+	Resources []ampResource `json:"resources"`
+	// Version is the concurrency token of the set: a replace sends it back as expected_version and
+	// is refused with a 409 when the set has changed since. It is empty when YCP does not return one.
+	Version string `json:"version"`
+}
+
+func readByocDesired(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, environmentId string) (byocDesiredState, error) {
+	var desired byocDesiredState
 	data, err := ycpDo(ctx, apiClient, http.MethodGet, accountId, byocDesiredPath(environmentId), nil, nil)
 	if err != nil {
-		return nil, err
-	}
-	var desired struct {
-		Resources []ampResource `json:"resources"`
+		return desired, err
 	}
 	if len(data) > 0 {
 		if err := json.Unmarshal(data, &desired); err != nil {
-			return nil, fmt.Errorf("unable to parse the desired state of environment %s: %v", environmentId, err)
+			return desired, fmt.Errorf("unable to parse the desired state of environment %s: %v", environmentId, err)
 		}
 	}
-	return desired.Resources, nil
+	return desired, nil
 }
 
-// setByocDesired replaces the environment's whole desired state.
-func setByocDesired(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, environmentId string, resources []ampResource) error {
+func getByocDesired(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, environmentId string) ([]ampResource, error) {
+	desired, err := readByocDesired(ctx, apiClient, accountId, environmentId)
+	return desired.Resources, err
+}
+
+// setByocDesired replaces the environment's whole desired state, on condition that it is still at
+// expectedVersion. An empty expectedVersion is left out, which makes the replace unconditional: a
+// YCP that returns no version rejects the field it does not know.
+func setByocDesired(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, environmentId string, resources []ampResource, expectedVersion string) error {
 	if resources == nil {
 		resources = []ampResource{}
 	}
@@ -105,24 +121,66 @@ func setByocDesired(ctx context.Context, apiClient *openapiclient.APIClient, acc
 	if len(resources) == 0 {
 		body["allow_empty"] = true
 	}
+	if expectedVersion != "" {
+		body["expected_version"] = expectedVersion
+	}
 	_, err := ycpDo(ctx, apiClient, http.MethodPost, accountId, byocDesiredPath(environmentId), nil, body)
 	return err
 }
 
+// A replace that lost to another writer is redone this many times, waiting longer each time up to
+// the maximum: about 20 seconds in all.
+const (
+	byocDesiredConflictRetries    = 8
+	byocDesiredConflictMaxBackoff = 5 * time.Second
+)
+
+// A var so tests can retry without waiting.
+var byocDesiredConflictBackoff = 250 * time.Millisecond
+
+// isYcpConflict reports whether YCP refused a desired-state replace because of another writer: the
+// set is no longer at the version sent (VERSION_CONFLICT), or the write lost a database conflict and
+// was rolled back (CONCURRENT_UPDATE). Nothing was written in either case.
+func isYcpConflict(err error) bool {
+	var apiErr *ycpError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict
+}
+
 // updateByocDesired applies change to the environment's desired state. Desired state is replaced
-// as a whole, so the read and write happen under the environment's lock.
+// as a whole, so the read and write happen under the environment's lock, which keeps the resources
+// of one apply from conflicting with each other. Other writers (the console, another workspace) are
+// handled by the version: when the set changed between the read and the write, YCP refuses the
+// write, and it is redone from a fresh read, so change may run more than once.
 func updateByocDesired(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, environmentId string, change func([]ampResource) ([]ampResource, error)) error {
 	unlock := lockByocEnvironment(environmentId)
 	defer unlock()
-	desired, err := getByocDesired(ctx, apiClient, accountId, environmentId)
-	if err != nil {
+
+	backoff := retry.WithMaxRetries(byocDesiredConflictRetries,
+		retry.WithCappedDuration(byocDesiredConflictMaxBackoff,
+			retry.WithJitterPercent(20, retry.NewExponential(byocDesiredConflictBackoff))))
+	err := retry.Do(ctx, backoff, func(ctx context.Context) error {
+		current, err := readByocDesired(ctx, apiClient, accountId, environmentId)
+		if err != nil {
+			return err
+		}
+		desired, err := change(current.Resources)
+		if err != nil {
+			return err
+		}
+		err = setByocDesired(ctx, apiClient, accountId, environmentId, desired, current.Version)
+		if isYcpConflict(err) {
+			tflog.Debug(ctx, "The desired state of environment "+environmentId+" changed during the write; retrying: "+err.Error())
+			return retry.RetryableError(err)
+		}
 		return err
+	})
+	if isYcpConflict(err) {
+		return &ycpError{StatusCode: http.StatusConflict, Message: fmt.Sprintf(
+			"the desired state of environment %s kept changing while it was written (%d attempts), so nothing was written; "+
+				"another client is writing to the environment, apply again once it is done. Last response: %v",
+			environmentId, byocDesiredConflictRetries+1, err)}
 	}
-	desired, err = change(desired)
-	if err != nil {
-		return err
-	}
-	return setByocDesired(ctx, apiClient, accountId, environmentId, desired)
+	return err
 }
 
 func mustMarshal(v interface{}) json.RawMessage {

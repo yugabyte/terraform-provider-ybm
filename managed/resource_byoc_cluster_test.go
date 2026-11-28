@@ -155,3 +155,181 @@ func TestAmpForksAndDependents(t *testing.T) {
 		t.Errorf("cluster dependents = %v", got)
 	}
 }
+
+// desiredWrites returns the bodies of the desired-state replaces the fake received.
+func desiredWrites(fake *fakeYcp) []map[string]interface{} {
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	var writes []map[string]interface{}
+	for i, req := range fake.requests {
+		if strings.HasPrefix(req, http.MethodPost+" ") && strings.HasSuffix(req, "/desired") {
+			writes = append(writes, fake.bodies[i])
+		}
+	}
+	return writes
+}
+
+func consoleCluster(name string) ampResource {
+	return ampResource{Kind: ampKindCluster, Name: name, Spec: json.RawMessage(`{"pg_version":18}`), Generation: 1}
+}
+
+func TestByocDesiredWriteIsRedoneAfterAnotherWriter(t *testing.T) {
+	fastByocConflictRetries(t)
+	fake := newFakeYcp()
+	fake.addByocEnv("env", "READY")
+	fake.addByocPool("env", "pool")
+	// The console declares a cluster between the provider's first read and its write.
+	reads := 0
+	fake.afterDesiredRead = func(f *fakeYcp, env string) {
+		if reads++; reads == 1 {
+			f.byoc[env].desired = append(f.byoc[env].desired, consoleCluster("pool/console"))
+		}
+	}
+	scope := newAmpScope(newTestYcpClient(t, fake.ServeHTTP), testAccountID, "env", "pool")
+	items := []ampPatchItem{{Kind: ampKindCluster, Name: "pool/orders", Spec: map[string]int{"pg_version": 18}}}
+	if err := scope.apply(context.Background(), "", ampIntentCreate, items); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"pool/console", "pool/orders"} {
+		if _, ok := findAmpDesired(fake.byoc["env"].desired, ampKindCluster, name); !ok {
+			t.Errorf("cluster %s was lost", name)
+		}
+	}
+	writes := desiredWrites(fake)
+	if len(writes) != 2 {
+		t.Fatalf("writes = %d, want the refused one and its redo", len(writes))
+	}
+	first, _ := writes[0]["expected_version"].(string)
+	second, _ := writes[1]["expected_version"].(string)
+	if first == "" || second == "" || first == second {
+		t.Errorf("expected_version = %q then %q, want the version of each read", first, second)
+	}
+}
+
+func TestByocDesiredWriteGivesUpWhenTheStateKeepsChanging(t *testing.T) {
+	fastByocConflictRetries(t)
+	fake := newFakeYcp()
+	fake.addByocEnv("env", "READY")
+	fake.addByocPool("env", "pool")
+	// Another client writes after every read.
+	reads := 0
+	fake.afterDesiredRead = func(f *fakeYcp, env string) {
+		reads++
+		f.byoc[env].desired = append(f.byoc[env].desired, consoleCluster("pool/console-"+strings.Repeat("x", reads)))
+	}
+	scope := newAmpScope(newTestYcpClient(t, fake.ServeHTTP), testAccountID, "env", "pool")
+	items := []ampPatchItem{{Kind: ampKindCluster, Name: "pool/orders", Spec: map[string]int{"pg_version": 18}}}
+	err := scope.apply(context.Background(), "", ampIntentCreate, items)
+	if !isYcpConflict(err) || !strings.Contains(err.Error(), "kept changing") {
+		t.Fatalf("err = %v", err)
+	}
+
+	if got := len(desiredWrites(fake)); got != byocDesiredConflictRetries+1 {
+		t.Errorf("writes = %d, want %d", got, byocDesiredConflictRetries+1)
+	}
+	if _, ok := findAmpDesired(fake.byoc["env"].desired, ampKindCluster, "pool/orders"); ok {
+		t.Error("a refused write was applied")
+	}
+	// Nothing the other client declared was dropped: the pool, and one cluster per read.
+	if got := len(fake.byoc["env"].desired); got != 1+reads {
+		t.Errorf("desired has %d resources, want %d: %v", got, 1+reads, desiredNames(fake.byoc["env"].desired))
+	}
+}
+
+// A conflict the change itself reports, such as a create of what already exists, is not a refused
+// write and is not retried.
+func TestByocDesiredChangeConflictIsNotRetried(t *testing.T) {
+	fastByocConflictRetries(t)
+	fake := newFakeYcp()
+	fake.addByocEnv("env", "READY")
+	fake.addByocPool("env", "pool")
+	scope := newAmpScope(newTestYcpClient(t, fake.ServeHTTP), testAccountID, "env", "pool")
+	items := []ampPatchItem{{Kind: ampKindCluster, Name: "pool/orders", Spec: map[string]int{"pg_version": 18}}}
+	if err := scope.apply(context.Background(), "", ampIntentCreate, items); err != nil {
+		t.Fatal(err)
+	}
+	err := scope.apply(context.Background(), "", ampIntentCreate, items)
+	if !isYcpConflict(err) || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("err = %v", err)
+	}
+	if got := len(desiredWrites(fake)); got != 1 {
+		t.Errorf("writes = %d, want only the first create", got)
+	}
+}
+
+// A YCP without optimistic concurrency returns no version and rejects the field, so none is sent.
+func TestByocDesiredWriteWithoutAVersion(t *testing.T) {
+	fake := newFakeYcp()
+	fake.noVersions = true
+	fake.addByocEnv("env", "READY")
+	fake.addByocPool("env", "pool")
+	scope := newAmpScope(newTestYcpClient(t, fake.ServeHTTP), testAccountID, "env", "pool")
+	items := []ampPatchItem{{Kind: ampKindCluster, Name: "pool/orders", Spec: map[string]int{"pg_version": 18}}}
+	if err := scope.apply(context.Background(), "", ampIntentCreate, items); err != nil {
+		t.Fatal(err)
+	}
+	writes := desiredWrites(fake)
+	if len(writes) != 1 {
+		t.Fatalf("writes = %d", len(writes))
+	}
+	if _, sent := writes[0]["expected_version"]; sent {
+		t.Errorf("expected_version was sent to a YCP that returned no version: %v", writes[0])
+	}
+}
+
+// Writers the provider's own lock does not cover, such as the console or another workspace, race
+// the provider's resources for real here. Each side redoes a refused write, and neither loses any.
+func TestByocDesiredWritersOutsideTheProviderLoseNothing(t *testing.T) {
+	fastByocConflictRetries(t)
+	fake := newFakeYcp()
+	fake.addByocEnv("env", "READY")
+	fake.addByocPool("env", "pool")
+	client := newTestYcpClient(t, fake.ServeHTTP)
+	scope := newAmpScope(client, testAccountID, "env", "pool")
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	names := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	for _, name := range names {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			items := []ampPatchItem{{Kind: ampKindCluster, Name: ampClusterName(scope.pool(), name), Spec: map[string]int{"pg_version": 18}}}
+			if err := scope.apply(ctx, "", ampIntentCreate, items); err != nil {
+				t.Error(err)
+			}
+		}(name)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for _, name := range names {
+			for {
+				current, err := readByocDesired(ctx, client, testAccountID, "env")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				err = setByocDesired(ctx, client, testAccountID, "env", append(current.Resources, consoleCluster("pool/console-"+name)), current.Version)
+				if isYcpConflict(err) {
+					continue
+				}
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				break
+			}
+		}
+	}()
+	wg.Wait()
+
+	for _, name := range names {
+		for _, cluster := range []string{"pool/" + name, "pool/console-" + name} {
+			if _, ok := findAmpDesired(fake.byoc["env"].desired, ampKindCluster, cluster); !ok {
+				t.Errorf("cluster %s was lost to a concurrent write", cluster)
+			}
+		}
+	}
+}
