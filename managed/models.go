@@ -640,6 +640,8 @@ type AmpCluster struct {
 	Extensions       []types.String `tfsdk:"extensions"`
 	BranchPgSettings types.Map      `tfsdk:"branch_pg_settings"`
 	BranchExtensions []types.String `tfsdk:"branch_extensions"`
+	BranchID         types.String   `tfsdk:"branch_id"`
+	BranchState      types.String   `tfsdk:"branch_state"`
 	ForceDestroy     types.Bool     `tfsdk:"force_destroy"`
 	ClusterID        types.String   `tfsdk:"cluster_id"`
 	EnvironmentID    types.String   `tfsdk:"environment_id"`
@@ -656,6 +658,8 @@ type ByocCluster struct {
 	Extensions       []types.String `tfsdk:"extensions"`
 	BranchPgSettings types.Map      `tfsdk:"branch_pg_settings"`
 	BranchExtensions []types.String `tfsdk:"branch_extensions"`
+	BranchID         types.String   `tfsdk:"branch_id"`
+	BranchState      types.String   `tfsdk:"branch_state"`
 	ForceDestroy     types.Bool     `tfsdk:"force_destroy"`
 	ClusterID        types.String   `tfsdk:"cluster_id"`
 	State            types.String   `tfsdk:"state"`
