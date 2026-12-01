@@ -92,8 +92,77 @@ func (r resourceAmpEndpoint) ModifyPlan(ctx context.Context, req resource.Modify
 	}
 	if c, ok := ampPlanCheckFrom(ctx, req, roleName); ok {
 		resp.Diagnostics.Append(c.check()...)
+		if roleName == ampRoleReadWrite && !resp.Diagnostics.HasError() {
+			resp.Diagnostics.Append(r.planWriterPassword(ctx, req, c)...)
+		}
 	}
 	resp.Diagnostics.Append(planAmpMemory(ctx, req, resp)...)
+}
+
+// ampEndpointReplaceAttributes are the attributes whose change replaces an endpoint.
+var ampEndpointReplaceAttributes = []string{
+	"environment_id", "storage_pool", "cluster_name", "cluster_id", "branch_name", "endpoint_name", "role", "connectivity_mode",
+}
+
+// planWriterPassword makes, at plan time, the check Create makes of a new read_write endpoint's
+// password, for an endpoint that is created or replaced. A replacement would otherwise destroy the
+// endpoint before Create refuses the new one. Only what the branch reports now is checked: values
+// not known yet, and a cluster or branch that is not there yet, are left to Create, which stays
+// the final check.
+func (r resourceAmpEndpoint) planWriterPassword(ctx context.Context, req resource.ModifyPlanRequest, c ampEndpointPlanCheck) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if !r.p.configured {
+		return diags
+	}
+	if c.Exists {
+		replaced := false
+		for _, name := range ampEndpointReplaceAttributes {
+			var planned, prior types.String
+			if req.Plan.GetAttribute(ctx, path.Root(name), &planned).HasError() || req.State.GetAttribute(ctx, path.Root(name), &prior).HasError() {
+				return diags
+			}
+			replaced = replaced || !planned.Equal(prior)
+		}
+		if !replaced {
+			return diags
+		}
+	}
+	var environmentId, storagePool, clusterName, branchName, configuredClusterID types.String
+	for name, v := range map[string]*types.String{
+		"environment_id": &environmentId, "storage_pool": &storagePool, "cluster_name": &clusterName, "branch_name": &branchName,
+	} {
+		// From the configuration: an unset branch_name is not known in the plan of a new endpoint.
+		if req.Config.GetAttribute(ctx, path.Root(name), v).HasError() || v.IsUnknown() {
+			return diags
+		}
+	}
+	// A cluster_id that is not known yet is that of a cluster this apply creates or replaces, so
+	// what the cluster of that name reports now says nothing about it.
+	if req.Config.GetAttribute(ctx, path.Root("cluster_id"), &configuredClusterID).HasError() || configuredClusterID.IsUnknown() {
+		return diags
+	}
+	password := types.StringNull()
+	if c.Credentials != nil {
+		password = c.Credentials.Password
+	}
+	if clusterName.IsNull() || password.IsUnknown() {
+		return diags
+	}
+	accountId, ok, message := getAccountId(ctx, r.p.client)
+	if !ok {
+		tflog.Debug(ctx, "Skipping the plan-time password check of the endpoint: unable to get account ID: "+message)
+		return diags
+	}
+	scope := newAmpScope(r.p.client, accountId, stringOr(environmentId, ""), stringOr(storagePool, ""))
+	snap, err := scope.snapshot(ctx)
+	if err != nil {
+		tflog.Debug(ctx, "Skipping the plan-time password check of the endpoint: "+err.Error())
+		return diags
+	}
+	_, found := checkAmpWriterPassword(snap, scope.pool(), clusterName.ValueString(), stringOr(branchName, ampDefaultBranch), !password.IsNull())
+	// The warning is given once, by Create.
+	diags.Append(found.Errors()...)
+	return diags
 }
 
 // planAmpMemory keeps an unset memory as it is unless cpu changes, when it follows the new cpu.
