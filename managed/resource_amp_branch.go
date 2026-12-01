@@ -449,10 +449,21 @@ func deleteAmpBranch(ctx context.Context, scope ampScope, clusterName, branchNam
 		return nil
 	}
 	roots := append([]string{branchPath}, ampForks(env, clusterPath, branchPath)...)
+	// As for a cluster, the check is also made on the desired state the delete is applied to.
+	// Forks are found by the branch IDs the agent reported, which the snapshot has.
+	var check func(desired []ampResource) error
 	if !force {
-		if dependents := ampDependents(env, roots, map[string]bool{ampKindBranch + " " + branchPath: true}); len(dependents) > 0 {
-			return fmt.Errorf("branch %s still has %s. Delete them first, or set force_destroy = true and apply "+
-				"before destroying the branch to delete them with it", branchName, strings.Join(dependents, ", "))
+		check = func(desired []ampResource) error {
+			current := ampEnvironmentResources{Desired: desired, Observed: env.Observed}
+			currentRoots := append([]string{branchPath}, ampForks(current, clusterPath, branchPath)...)
+			if dependents := ampDependents(current, currentRoots, map[string]bool{ampKindBranch + " " + branchPath: true}); len(dependents) > 0 {
+				return fmt.Errorf("branch %s still has %s. Delete them first, or set force_destroy = true and apply "+
+					"before destroying the branch to delete them with it", branchName, strings.Join(dependents, ", "))
+			}
+			return nil
+		}
+		if err := check(env.Desired); err != nil {
+			return err
 		}
 	}
 	items := make([]ampPatchItem, 0, len(roots))
@@ -461,7 +472,7 @@ func deleteAmpBranch(ctx context.Context, scope ampScope, clusterName, branchNam
 		items = append(items, ampPatchItem{Kind: ampKindBranch, Name: root})
 		targets = append(targets, ampTarget{Kind: ampKindBranch, Name: root})
 	}
-	if err := scope.apply(ctx, env.Region, ampIntentDelete, items); err != nil && !isYcpNotFound(err) {
+	if err := scope.applyIf(ctx, env.Region, ampIntentDelete, items, check); err != nil && !isYcpNotFound(err) {
 		return err
 	}
 	return waitForAmpGone(ctx, scope, targets)

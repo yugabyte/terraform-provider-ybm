@@ -70,6 +70,15 @@ func (s ampScope) snapshot(ctx context.Context) ([]ampEnvironmentResources, erro
 
 // apply performs one intent on the given resources. region is only used for AMP Managed.
 func (s ampScope) apply(ctx context.Context, region string, intent string, items []ampPatchItem) error {
+	return s.applyIf(ctx, region, intent, items, nil)
+}
+
+// applyIf is apply on a condition: check, when set, must pass on the desired state the intent is
+// applied to. A BYOC write that another writer got in before is redone from a fresh read, and check
+// runs on every read, so it sees what that writer declared. AMP Managed applies the intent itself
+// and hands the provider no desired state to check, so there the caller's own check on its
+// snapshot is all there is.
+func (s ampScope) applyIf(ctx context.Context, region string, intent string, items []ampPatchItem, check func(desired []ampResource) error) error {
 	if !s.isByoc() {
 		method := map[string]string{
 			ampIntentCreate: http.MethodPost,
@@ -85,6 +94,11 @@ func (s ampScope) apply(ctx context.Context, region string, intent string, items
 			if _, ok := findAmpDesired(desired, ampKindStoragePool, s.pool()); !ok {
 				return nil, &ycpError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf(
 					"storage pool %s does not exist in environment %s; create it with ybm_amp_byoc_storage_pool", s.pool(), s.environmentId)}
+			}
+		}
+		if check != nil {
+			if err := check(desired); err != nil {
+				return nil, err
 			}
 		}
 		return applyAmpIntent(desired, intent, items)
