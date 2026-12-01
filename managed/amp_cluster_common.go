@@ -456,7 +456,9 @@ type ampEndpointPlanCheck struct {
 	PriorCredentials *AmpCredentials
 	Exists           bool
 	// Empty when the role is not known yet.
-	Role           string
+	Role string
+	// The branch the endpoint serves; main when it is not known yet.
+	Branch         string
 	SuspendTimeout types.Int64
 }
 
@@ -496,6 +498,15 @@ func (c ampEndpointPlanCheck) check() diag.Diagnostics {
 			diags.AddAttributeWarning(path.Root("credentials").AtName("password"), "Password is only recorded",
 				"The password of an existing endpoint cannot be set, so this password is only stored in state. "+
 					"Make sure it is the endpoint's current password.")
+		case password.IsNull() && c.Branch != ampDefaultBranch:
+			// On a branch other than main the password may always be dropped from state, whether or
+			// not the endpoint took it. A new read_write endpoint there refuses one where the
+			// branch shares the cluster's, so a configuration that still has one could otherwise
+			// neither keep it nor remove it.
+			if !prior.IsNull() {
+				diags.AddAttributeWarning(path.Root("credentials"), "Password is only removed from state",
+					"Removing the password does not change the endpoint or the password it accepts. It is only removed from the Terraform state.")
+			}
 		case !prior.Equal(password):
 			diags.AddAttributeError(path.Root("credentials").AtName("password"), "Password cannot be changed",
 				"Passwords cannot be rotated yet, so the password cannot be changed or removed after creation.")
@@ -511,6 +522,11 @@ func ampPlanCheckFrom(ctx context.Context, req resource.ModifyPlanRequest, role 
 	if req.Plan.Raw.IsNull() {
 		return c, false
 	}
+	var branch types.String
+	if diags := req.Plan.GetAttribute(ctx, path.Root("branch_name"), &branch); diags.HasError() {
+		return c, false
+	}
+	c.Branch = stringOr(branch, ampDefaultBranch)
 	if diags := req.Plan.GetAttribute(ctx, path.Root("credentials"), &c.Credentials); diags.HasError() {
 		return c, false
 	}

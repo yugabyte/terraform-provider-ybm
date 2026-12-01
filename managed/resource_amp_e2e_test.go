@@ -643,6 +643,153 @@ func TestByocClusterWaitsForTheAgent(t *testing.T) {
 	}
 }
 
+// The password belongs to the cluster: the read_write endpoint on main sets it, and a branch's
+// read_write endpoint shares it. A password that would not be applied is refused rather than stored.
+func TestAmpWriterPasswordIsTheClusters(t *testing.T) {
+	h := newTfHarness(t)
+	h.fake.addByocEnv("acme", "READY")
+	h.fake.addByocPool("acme", "payments")
+	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1"})
+	mustApply(t, h, "ybm_amp_byoc_cluster", tftypes.Value{}, map[string]interface{}{"environment_id": "acme", "storage_pool": "payments", "cluster_name": "orders"})
+
+	for name, parent := range map[string]map[string]interface{}{
+		"shared": {"cluster_name": "orders"},
+		"byoc":   {"environment_id": "acme", "storage_pool": "payments", "cluster_name": "orders"},
+	} {
+		declared := func(endpoint string) bool {
+			if name == "byoc" {
+				_, ok := byocSpec(t, h, "acme", ampKindEndpoint, "payments/orders/"+endpoint)
+				return ok
+			}
+			return managedDeclared(h, "us-east-1", ampKindEndpoint, testAccountID+"/orders/"+endpoint)
+		}
+		primaryConfig := withAttrs(parent, map[string]interface{}{"endpoint_name": "primary", "role": "read_write"})
+
+		// The cluster has no password yet, so the read_write endpoint on main must set it.
+		requirePlanError(t, h, "ybm_amp_endpoint", tftypes.Value{}, primaryConfig, "Password required")
+		if _, diags := h.apply("ybm_amp_endpoint", tftypes.Value{}, primaryConfig); !strings.Contains(diagText(diags), "Password required") {
+			t.Errorf("%s: the first read_write endpoint was created without a password: %s", name, diagText(diags))
+		}
+		if declared("main/primary") {
+			t.Errorf("%s: a refused endpoint was declared", name)
+		}
+		primaryConfig["credentials"] = creds("Password123#")
+		primary, diags := h.apply("ybm_amp_endpoint", tftypes.Value{}, primaryConfig)
+		if len(diags) != 0 {
+			t.Fatalf("%s: the read_write endpoint on main: %s", name, diagText(diags))
+		}
+
+		// A branch shares the cluster's password, so another one on its endpoint is refused.
+		devConfig := withAttrs(parent, map[string]interface{}{"branch_name": "dev", "endpoint_name": "rw", "role": "read_write"})
+		// Until the branch exists there is nothing to go by, so the plan says nothing.
+		if p := h.plan("ybm_amp_endpoint", tftypes.NewValue(h.resourceType("ybm_amp_endpoint"), nil),
+			withAttrs(devConfig, map[string]interface{}{"credentials": creds("Password#123")})); len(p.diags) != 0 {
+			t.Errorf("%s: the plan of an endpoint on a branch that does not exist yet: %s", name, diagText(p.diags))
+		}
+		mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, withAttrs(parent, map[string]interface{}{"branch_name": "dev"}))
+		// It is refused at plan time. A cluster this apply replaces is not the one that reports now.
+		requirePlanError(t, h, "ybm_amp_endpoint", tftypes.Value{}, withAttrs(devConfig, map[string]interface{}{"credentials": creds("Password#123")}),
+			"Unexpected password")
+		if p := h.plan("ybm_amp_endpoint", tftypes.NewValue(h.resourceType("ybm_amp_endpoint"), nil),
+			withAttrs(devConfig, map[string]interface{}{"credentials": creds("Password#123"), "cluster_id": unknown{}})); len(p.diags) != 0 {
+			t.Errorf("%s: the plan of an endpoint of a cluster that is not created yet: %s", name, diagText(p.diags))
+		}
+		_, diags = h.apply("ybm_amp_endpoint", tftypes.Value{}, withAttrs(devConfig, map[string]interface{}{"credentials": creds("Password#123")}))
+		if !strings.Contains(diagText(diags), "Unexpected password") || !strings.Contains(diagText(diags), "takes no password on its read_write endpoint") {
+			t.Errorf("%s: a branch's read_write endpoint took its own password: %s", name, diagText(diags))
+		}
+		if declared("dev/rw") {
+			t.Errorf("%s: a refused endpoint was declared", name)
+		}
+		if _, diags := h.apply("ybm_amp_endpoint", tftypes.Value{}, devConfig); len(diags) != 0 {
+			t.Errorf("%s: a branch's read_write endpoint without a password: %s", name, diagText(diags))
+		}
+
+		// Replacing the read_write endpoint on main keeps the password in its configuration. The
+		// cluster's is already set, so it is only recorded, with a warning.
+		if diags := h.destroy("ybm_amp_endpoint", primary); hasErrors(diags) {
+			t.Fatalf("%s: %s", name, diagText(diags))
+		}
+		primary, diags = h.apply("ybm_amp_endpoint", tftypes.Value{}, primaryConfig)
+		if hasErrors(diags) || !strings.Contains(diagText(diags), "Password is only recorded") {
+			t.Errorf("%s: replacing the read_write endpoint on main: %s", name, diagText(diags))
+		}
+		requirePlanNoop(t, h, "ybm_amp_endpoint", primary, primaryConfig)
+		// It is not sent again: AMP ignores it now and will come to reject it.
+		writes := sentBodies(h, "POST", testAccountID+"/orders/main/primary")
+		if name == "byoc" {
+			writes = sentBodies(h, "POST", "payments/orders/main/primary")
+		}
+		if len(writes) == 0 || strings.Contains(writes[len(writes)-1], "Password123#") {
+			t.Errorf("%s: the replaced endpoint was declared with a password again: %v", name, writes)
+		}
+	}
+}
+
+// What a branch reports decides, not its name: an AMP controller that predates shared passwords
+// wants one on every read_write endpoint, and an agent that reports nothing is not second-guessed.
+func TestAmpWriterPasswordFollowsWhatTheBranchReports(t *testing.T) {
+	h := newTfHarness(t)
+	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1"})
+	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
+		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+	})
+	mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "branch_name": "dev"})
+	devConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "dev", "endpoint_name": "rw", "role": "read_write"}
+
+	h.fake.mu.Lock()
+	h.fake.passwordOnEveryWriter = true
+	h.fake.mu.Unlock()
+	if _, diags := h.apply("ybm_amp_endpoint", tftypes.Value{}, devConfig); !strings.Contains(diagText(diags), "Password required") {
+		t.Errorf("a read_write endpoint was created without the password its branch requires: %s", diagText(diags))
+	}
+	dev, diags := h.apply("ybm_amp_endpoint", tftypes.Value{}, withAttrs(devConfig, map[string]interface{}{"credentials": creds("Password#123")}))
+	if len(diags) != 0 {
+		t.Fatalf("a read_write endpoint with the password its branch requires: %s", diagText(diags))
+	}
+	if diags := h.destroy("ybm_amp_endpoint", dev); hasErrors(diags) {
+		t.Fatal(diagText(diags))
+	}
+
+	// An endpoint that was given a password its branch does not take, as before this check, would
+	// be refused when it is replaced. So the password can be removed from it, which only drops it
+	// from state; on main it still cannot.
+	withPassword := withAttrs(devConfig, map[string]interface{}{"credentials": creds("Password#123")})
+	dev = mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, withPassword)
+	h.fake.mu.Lock()
+	h.fake.passwordOnEveryWriter = false
+	h.fake.mu.Unlock()
+	requirePlanNoop(t, h, "ybm_amp_endpoint", dev, withPassword)
+	// Replacing it would destroy it before the new one's password is refused, so the plan fails.
+	// Without the password the same replacement plans.
+	renamed := map[string]interface{}{"endpoint_name": "rw2"}
+	requirePlanError(t, h, "ybm_amp_endpoint", dev, withAttrs(withPassword, renamed), "Unexpected password")
+	if p := h.plan("ybm_amp_endpoint", dev, withAttrs(devConfig, renamed)); hasErrors(p.diags) || !p.requiresReplace {
+		t.Errorf("replacing a branch's read_write endpoint without its password: replace = %v, %s", p.requiresReplace, diagText(p.diags))
+	}
+	dev, diags = h.apply("ybm_amp_endpoint", dev, devConfig)
+	if hasErrors(diags) || !strings.Contains(diagText(diags), "Password is only removed from state") {
+		t.Fatalf("removing the password of a branch's read_write endpoint: %s", diagText(diags))
+	}
+	requirePlanNoop(t, h, "ybm_amp_endpoint", dev, devConfig)
+	if diags := h.destroy("ybm_amp_endpoint", dev); hasErrors(diags) {
+		t.Fatal(diagText(diags))
+	}
+
+	h.fake.mu.Lock()
+	h.fake.passwordOnEveryWriter, h.fake.noPasswordRequired = false, true
+	h.fake.mu.Unlock()
+	for _, config := range []map[string]interface{}{devConfig, withAttrs(devConfig, map[string]interface{}{"endpoint_name": "rw2", "credentials": creds("Password#123")})} {
+		state, diags := h.apply("ybm_amp_endpoint", tftypes.Value{}, config)
+		if len(diags) != 0 {
+			t.Fatalf("an endpoint of a branch that reports nothing about its password: %s", diagText(diags))
+		}
+		if diags := h.destroy("ybm_amp_endpoint", state); hasErrors(diags) {
+			t.Fatal(diagText(diags))
+		}
+	}
+}
+
 func TestAeonPgCreateFailsWhenTheClusterDisappears(t *testing.T) {
 	h := newTfHarness(t)
 	h.fake.addByocEnv("acme", "READY")

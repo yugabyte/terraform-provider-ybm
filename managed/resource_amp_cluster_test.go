@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
@@ -233,6 +235,28 @@ func TestReadAmpCluster(t *testing.T) {
 	}
 	if _, found, _ := readAmpCluster(desired, observed, "p", "other"); found {
 		t.Error("found a cluster that is not declared")
+	}
+}
+
+// The plan-time password check of a replaced endpoint goes by ampEndpointReplaceAttributes, so it
+// must name every attribute whose change replaces an endpoint, and no other.
+func TestAmpEndpointReplaceAttributesMatchTheSchema(t *testing.T) {
+	var resp resource.SchemaResponse
+	(&resourceAmpEndpoint{}).Schema(context.Background(), resource.SchemaRequest{}, &resp)
+	listed := map[string]bool{}
+	for _, name := range ampEndpointReplaceAttributes {
+		listed[name] = true
+	}
+	for name, a := range resp.Schema.Attributes {
+		replaces := false
+		if s, ok := a.(schema.StringAttribute); ok {
+			for _, m := range s.PlanModifiers {
+				replaces = replaces || strings.Contains(m.Description(context.Background()), "destroy and recreate")
+			}
+		}
+		if replaces != listed[name] {
+			t.Errorf("%s: replaces the endpoint = %v, in ampEndpointReplaceAttributes = %v", name, replaces, listed[name])
+		}
 	}
 }
 
