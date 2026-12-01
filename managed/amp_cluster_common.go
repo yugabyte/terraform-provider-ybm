@@ -406,12 +406,15 @@ func ampDefaultMemory(cpu string) (string, error) {
 	return fmt.Sprintf("%dMi", int64(vcpus*8192)), nil
 }
 
+// clusterSpec returns the spec a cluster is created with. It carries the main branch's extensions,
+// which is how the main branch gets them from the start.
 func (c ampClusterConfig) clusterSpec() ampClusterSpec {
-	return ampClusterSpec{PgVersion: c.PgVersion, Engine: c.Engine}
+	return ampClusterSpec{PgVersion: c.PgVersion, Engine: c.Engine, Extensions: c.BranchExtensions}
 }
 
-// mainBranchSpec returns the main branch's spec. A new branch takes no extensions, so they are
-// only sent once the branch exists.
+// mainBranchSpec returns the main branch's spec. A new branch takes no extensions, and the main
+// branch has the cluster's from the start, so they are only declared on it once it exists, which
+// is how more are added.
 func (c ampClusterConfig) mainBranchSpec(exists bool) ampBranchSpec {
 	spec := ampBranchSpec{PgSettings: c.BranchPgSettings}
 	if exists {
@@ -651,6 +654,9 @@ func readAmpCluster(desired []ampResource, observed []ampObserved, pool, cluster
 	}
 	s.Config.PgVersion = cs.PgVersion
 	s.Config.Engine = cs.Engine
+	// The main branch's extensions are those the cluster was created with, until more are added,
+	// from when on the main branch declares them all.
+	s.Config.BranchExtensions = cs.Extensions
 	s.State = "creating"
 	if o, ok := findAmpObserved(observed, ampKindCluster, ampClusterName(pool, cluster)); ok {
 		s.ClusterID = o.Attrs["id"]
@@ -669,7 +675,9 @@ func readAmpCluster(desired []ampResource, observed []ampObserved, pool, cluster
 			return s, true, fmt.Errorf("unable to parse the spec of the main branch of cluster %s: %v", cluster, err)
 		}
 		s.Config.BranchPgSettings = bs.PgSettings
-		s.Config.BranchExtensions = bs.Extensions
+		if len(bs.Extensions) > 0 {
+			s.Config.BranchExtensions = bs.Extensions
+		}
 	}
 	// Until the agent reports the main branch, it has no ID.
 	s.BranchState = "creating"
@@ -717,8 +725,8 @@ func ampClusterTargets(pool, clusterName string) []ampTarget {
 	}
 }
 
-// createAmpCluster creates a cluster with its main branch, then adds the main branch's
-// extensions, which a new branch does not take.
+// createAmpCluster creates a cluster with its main branch. The main branch's extensions go in the
+// cluster's spec, so the branch has them from the start.
 func createAmpCluster(ctx context.Context, scope ampScope, region, clusterName string, config ampClusterConfig) (created bool, err error) {
 	pool := scope.pool()
 	if err := scope.apply(ctx, region, ampIntentCreate, ampCreateClusterItems(pool, clusterName, config)); err != nil {
@@ -726,16 +734,6 @@ func createAmpCluster(ctx context.Context, scope ampScope, region, clusterName s
 	}
 	if err := waitForAmp(ctx, scope, ampClusterTargets(pool, clusterName)); err != nil {
 		return true, fmt.Errorf("the cluster did not become ready: %v", err)
-	}
-	if len(config.BranchExtensions) > 0 {
-		items := []ampPatchItem{{Kind: ampKindBranch, Name: ampBranchName(pool, clusterName, ampDefaultBranch),
-			Spec: ampBranchSpec{Extensions: config.BranchExtensions}}}
-		if err := scope.apply(ctx, region, ampIntentUpdate, items); err != nil {
-			return true, fmt.Errorf("unable to add the main branch's extensions: %v", err)
-		}
-		if err := waitForAmp(ctx, scope, ampClusterTargets(pool, clusterName)); err != nil {
-			return true, fmt.Errorf("the main branch's extensions were not added: %v", err)
-		}
 	}
 	return true, nil
 }

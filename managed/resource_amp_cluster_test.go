@@ -153,8 +153,9 @@ func TestAmpClusterConfigLeavesUnsetValuesToTheService(t *testing.T) {
 		t.Errorf("main branch spec = %s", b)
 	}
 	c = newAmpClusterConfig(types.Int64Value(17), types.StringValue("postgres"), nullMap, []types.String{types.StringValue("vector")}, nullMap)
-	// Extensions are never part of the cluster's spec, which cannot be changed once it is created.
-	if b, _ := json.Marshal(c.clusterSpec()); string(b) != `{"pg_version":17,"engine":"postgres"}` {
+	// The main branch gets its extensions from the spec its cluster is created with. More are
+	// declared on the branch itself, once it exists.
+	if b, _ := json.Marshal(c.clusterSpec()); string(b) != `{"pg_version":17,"engine":"postgres","extensions":["vector"]}` {
 		t.Errorf("cluster spec = %s", b)
 	}
 	if b, _ := json.Marshal(c.mainBranchSpec(false)); string(b) != `{}` {
@@ -207,8 +208,8 @@ func TestAmpResourceProgress(t *testing.T) {
 }
 
 func TestReadAmpCluster(t *testing.T) {
-	// The cluster's own extensions, as a console or an older provider declares them, are not read:
-	// they only seeded the main branch's.
+	// The main branch declares its extensions once any were added to those its cluster was created
+	// with, and then they are read from it.
 	desired := []ampResource{
 		{Kind: ampKindCluster, Name: "p/c", Spec: json.RawMessage(`{"extensions":["vector"]}`)},
 		{Kind: ampKindBranch, Name: "p/c/main", Spec: json.RawMessage(`{"pg_settings":{"work_mem":"32MB","jit":"off"},"extensions":["postgis"]}`)},
@@ -233,6 +234,11 @@ func TestReadAmpCluster(t *testing.T) {
 	}
 	if !reflect.DeepEqual(s, want) {
 		t.Errorf("status = %+v", s)
+	}
+	// Until then they are the ones the cluster was created with.
+	seeded := []ampResource{desired[0], {Kind: ampKindBranch, Name: "p/c/main", Spec: json.RawMessage(`{"pg_settings":{"jit":"off"}}`)}}
+	if s, _, _ := readAmpCluster(seeded, observed, "p", "c"); fmt.Sprint(s.Config.BranchExtensions) != "[vector]" {
+		t.Errorf("extensions of a main branch that declares none = %v", s.Config.BranchExtensions)
 	}
 	// Until the agent reports the main branch, it has no ID.
 	s, _, _ = readAmpCluster(desired, observed[:1], "p", "c")

@@ -154,16 +154,17 @@ func TestAeonPgClusterLifecycle(t *testing.T) {
 			t.Errorf("%s = %q, want %q", attr, got, want)
 		}
 	}
-	// Unset values are left to the service and read back from what it applied.
-	if spec := managedSpec(t, h, "us-east-1", ampKindCluster, pool+"/orders"); len(spec) != 0 {
+	// Unset values are left to the service and read back from what it applied. The main branch's
+	// extensions go in the cluster's spec, which gives them to the branch from the start: a new
+	// branch takes none of its own, and nothing is written after the create.
+	if spec := managedSpec(t, h, "us-east-1", ampKindCluster, pool+"/orders"); fmt.Sprint(spec) != "map[extensions:[vector]]" {
 		t.Errorf("cluster spec = %v", spec)
 	}
-	// The main branch's extensions are added once it exists, since a new branch takes none.
-	if spec := managedSpec(t, h, "us-east-1", ampKindBranch, pool+"/orders/main"); fmt.Sprint(spec) != "map[extensions:[vector] pg_settings:map[work_mem:32MB]]" {
+	if spec := managedSpec(t, h, "us-east-1", ampKindBranch, pool+"/orders/main"); fmt.Sprint(spec) != "map[pg_settings:map[work_mem:32MB]]" {
 		t.Errorf("main branch spec = %v", spec)
 	}
-	if posts := sentBodies(h, "POST", "orders/main"); len(posts) != 1 || strings.Contains(posts[0], "vector") {
-		t.Errorf("the main branch was created with its extensions: %v", posts)
+	if posts, puts := sentBodies(h, "POST", "orders/main"), sentBodies(h, "PUT", "orders/main"); len(posts) != 1 || len(puts) != 0 {
+		t.Errorf("the cluster was not created in one write: %d creates, %d updates %v", len(posts), len(puts), puts)
 	}
 	requirePlanNoop(t, h, "ybm_amp_cluster", cluster, config)
 	requirePlanNoop(t, h, "ybm_amp_cluster", h.read("ybm_amp_cluster", cluster), config)
@@ -247,6 +248,13 @@ func TestAeonPgClusterLifecycle(t *testing.T) {
 	cluster = mustApply(t, h, "ybm_amp_cluster", cluster, config)
 	if got := attrString(t, cluster, "cluster_id"); got != clusterID {
 		t.Errorf("adding an extension changed the cluster: cluster_id %s became %s", clusterID, got)
+	}
+	// It is declared on the main branch, with those it has. The cluster's spec is not touched.
+	if got := fmt.Sprint(managedSpec(t, h, "us-east-1", ampKindBranch, pool+"/orders/main")["extensions"]); got != "[postgis vector]" && got != "[vector postgis]" {
+		t.Errorf("main branch extensions = %s", got)
+	}
+	if spec := managedSpec(t, h, "us-east-1", ampKindCluster, pool+"/orders"); fmt.Sprint(spec) != "map[extensions:[vector]]" {
+		t.Errorf("the cluster's spec was rewritten: %v", spec)
 	}
 	requirePlanNoop(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector", "postgis"}}))
 	requirePlanError(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector"}}),
@@ -671,85 +679,56 @@ func TestByocClusterWaitsForTheAgent(t *testing.T) {
 	}
 }
 
-// A cluster has one set of extensions, its main branch's, declared as branch_extensions and added
-// in place. A cluster whose own spec carries extensions, as an older provider or a console
-// declares them, is neither replaced nor rewritten, and a state that recorded them still loads.
+// A cluster has one set of extensions, its main branch's, declared as branch_extensions. A new
+// cluster gets them in the one write that creates it, in the cluster's spec, and adding one later
+// is an update in place of the main branch that never replaces the cluster.
 func TestAmpClusterExtensionsAreTheMainBranchs(t *testing.T) {
 	h := newTfHarness(t)
 	h.fake.addByocEnv("acme", "READY")
 	h.fake.addByocPool("acme", "payments")
 
 	for name, config := range map[string]map[string]interface{}{
-		"ybm_amp_cluster":      {"cluster_name": "orders", "region": "us-east-1"},
-		"ybm_amp_byoc_cluster": {"environment_id": "acme", "storage_pool": "payments", "cluster_name": "orders"},
+		"ybm_amp_cluster":      {"cluster_name": "orders", "region": "us-east-1", "branch_extensions": []string{"vector"}},
+		"ybm_amp_byoc_cluster": {"environment_id": "acme", "storage_pool": "payments", "cluster_name": "orders", "branch_extensions": []string{"vector"}},
 	} {
 		for _, a := range h.schema(name).Block.Attributes {
 			if a.Name == "extensions" {
 				t.Errorf("%s still has extensions, which forces a new cluster when one is added", name)
 			}
 		}
-		clusterSpec := func() map[string]interface{} {
+		specs := func() (cluster, main map[string]interface{}) {
 			if name == "ybm_amp_byoc_cluster" {
-				spec, _ := byocSpec(t, h, "acme", ampKindCluster, "payments/orders")
-				return spec
+				cluster, _ = byocSpec(t, h, "acme", ampKindCluster, "payments/orders")
+				main, _ = byocSpec(t, h, "acme", ampKindBranch, "payments/orders/main")
+				return cluster, main
 			}
-			return managedSpec(t, h, "us-east-1", ampKindCluster, testAccountID+"/orders")
-		}
-		mainSpec := func() map[string]interface{} {
-			if name == "ybm_amp_byoc_cluster" {
-				spec, _ := byocSpec(t, h, "acme", ampKindBranch, "payments/orders/main")
-				return spec
-			}
-			return managedSpec(t, h, "us-east-1", ampKindBranch, testAccountID+"/orders/main")
+			return managedSpec(t, h, "us-east-1", ampKindCluster, testAccountID+"/orders"),
+				managedSpec(t, h, "us-east-1", ampKindBranch, testAccountID+"/orders/main")
 		}
 
 		cluster := mustApply(t, h, name, tftypes.Value{}, config)
 		clusterID := attrString(t, cluster, "cluster_id")
-		// As an older provider created it: the extensions are in the cluster's own spec.
-		h.fake.mu.Lock()
-		for i, r := range h.fake.managed["us-east-1"] {
-			if name == "ybm_amp_cluster" && r.Kind == ampKindCluster {
-				h.fake.managed["us-east-1"][i].Spec = json.RawMessage(`{"extensions":["vector"]}`)
-			}
+		if clusterSpec, mainSpec := specs(); fmt.Sprint(clusterSpec["extensions"]) != "[vector]" || mainSpec["extensions"] != nil {
+			t.Errorf("%s: a new cluster's extensions: cluster spec %v, main branch spec %v", name, clusterSpec, mainSpec)
 		}
-		for i, r := range h.fake.byoc["acme"].desired {
-			if name == "ybm_amp_byoc_cluster" && r.Kind == ampKindCluster {
-				h.fake.byoc["acme"].desired[i].Spec = json.RawMessage(`{"extensions":["vector"]}`)
-			}
-		}
-		h.fake.mu.Unlock()
+		requirePlanNoop(t, h, name, h.read(name, cluster), config)
 
-		// Its state, which recorded them, loads without them.
-		typ := h.resourceType(name)
-		upgraded, err := h.srv.UpgradeResourceState(context.Background(), &tfprotov6.UpgradeResourceStateRequest{
-			TypeName: name, RawState: &tfprotov6.RawState{JSON: []byte(`{"cluster_name":"orders","cluster_id":"` + clusterID + `","extensions":["vector"]}`)},
-		})
-		if err != nil || hasErrors(upgraded.Diagnostics) {
-			t.Fatalf("%s: a state with extensions: %v %s", name, err, diagText(upgraded.Diagnostics))
+		added := withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector", "postgis"}})
+		if p := h.plan(name, cluster, added); hasErrors(p.diags) || p.requiresReplace {
+			t.Errorf("%s: adding an extension: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
 		}
-		if loaded, err := upgraded.UpgradedState.Unmarshal(typ); err != nil || attrString(t, loaded, "cluster_id") != clusterID {
-			t.Errorf("%s: the loaded state: %v %v", name, loaded, err)
-		}
-
-		// Its extensions are not drift, and declaring them on the main branch is an update in place
-		// that leaves the cluster's spec as it was.
-		cluster = h.read(name, cluster)
-		requirePlanNoop(t, h, name, cluster, config)
-		withExtensions := withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector", "postgis"}})
-		if p := h.plan(name, cluster, withExtensions); hasErrors(p.diags) || p.requiresReplace {
-			t.Errorf("%s: declaring the extensions: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
-		}
-		cluster = mustApply(t, h, name, cluster, withExtensions)
+		cluster = mustApply(t, h, name, cluster, added)
 		if got := attrString(t, cluster, "cluster_id"); got != clusterID {
-			t.Errorf("%s: declaring the extensions changed the cluster: cluster_id %s became %s", name, clusterID, got)
+			t.Errorf("%s: adding an extension changed the cluster: cluster_id %s became %s", name, clusterID, got)
 		}
-		if got := fmt.Sprint(mainSpec()["extensions"]); got != "[vector postgis]" && got != "[postgis vector]" {
+		clusterSpec, mainSpec := specs()
+		if got := fmt.Sprint(mainSpec["extensions"]); got != "[vector postgis]" && got != "[postgis vector]" {
 			t.Errorf("%s: main branch extensions = %s", name, got)
 		}
-		if got := fmt.Sprint(clusterSpec()["extensions"]); got != "[vector]" {
+		if got := fmt.Sprint(clusterSpec["extensions"]); got != "[vector]" {
 			t.Errorf("%s: the cluster's spec was rewritten: extensions = %s", name, got)
 		}
-		requirePlanNoop(t, h, name, cluster, withExtensions)
+		requirePlanNoop(t, h, name, h.read(name, cluster), added)
 	}
 }
 
