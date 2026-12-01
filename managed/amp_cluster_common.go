@@ -225,6 +225,15 @@ func ampClusterAttributes() map[string]schema.Attribute {
 		"branch_pg_settings": ampPgSettingsAttribute(
 			"PostgreSQL settings of the main branch, such as work_mem. They apply to every endpoint on main; an endpoint's own pg_settings override them."),
 		"branch_extensions": ampExtensionsAttribute("Extensions to install in the main branch."),
+		"branch_id": schema.StringAttribute{
+			Description:   "The ID of the main branch.",
+			Computed:      true,
+			PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
+		},
+		"branch_state": schema.StringAttribute{
+			Description: "The state the main branch last reported.",
+			Computed:    true,
+		},
 		"force_destroy": ampForceDestroyAttribute(
 			"Whether destroying or replacing the cluster may also delete its endpoints and the branches other than main. " +
 				"Without it, deleting a cluster that still has them fails."),
@@ -613,9 +622,11 @@ func readAmpEndpoint(desired []ampResource, observed []ampObserved, path string)
 
 // ampClusterStatus is what the provider reads back for a cluster and its main branch.
 type ampClusterStatus struct {
-	Config    ampClusterConfig
-	ClusterID string
-	State     string
+	Config      ampClusterConfig
+	ClusterID   string
+	State       string
+	BranchID    string
+	BranchState string
 }
 
 // readAmpCluster finds the cluster in a storage pool's desired and observed state.
@@ -653,6 +664,12 @@ func readAmpCluster(desired []ampResource, observed []ampObserved, pool, cluster
 		}
 		s.Config.BranchPgSettings = bs.PgSettings
 		s.Config.BranchExtensions = bs.Extensions
+	}
+	// Until the agent reports the main branch, it has no ID.
+	s.BranchState = "creating"
+	if o, ok := findAmpObserved(observed, ampKindBranch, ampBranchName(pool, cluster, ampDefaultBranch)); ok {
+		s.BranchID = o.Attrs["id"]
+		s.BranchState = o.State
 	}
 	return s, true, nil
 }
