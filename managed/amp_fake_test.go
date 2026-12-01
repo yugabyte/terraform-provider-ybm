@@ -7,6 +7,8 @@ package managed
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"math/big"
@@ -46,6 +48,12 @@ type fakeYcp struct {
 	// noPasswordRequired makes branches report nothing about passwords, as an agent that predates
 	// the attribute does.
 	noPasswordRequired bool
+	// afterDesiredRead, when set, runs after each read of a BYOC environment's desired state with
+	// the lock held, as another client writing between a client's read and its write.
+	afterDesiredRead func(f *fakeYcp, env string)
+	// noVersions makes the fake a YCP without optimistic concurrency: reads carry no version and a
+	// write that sends expected_version is refused as an unknown field.
+	noVersions bool
 }
 
 type fakeByocEnv struct {
@@ -77,6 +85,18 @@ func (f *fakeYcp) addByocPool(env, pool string) {
 	defer f.mu.Unlock()
 	f.byoc[env].desired = append(f.byoc[env].desired, ampResource{Kind: ampKindStoragePool, Name: pool,
 		Spec: mustMarshal(ampStoragePoolSpec{OwnerUserID: testAccountID}), Generation: 1})
+}
+
+// fakeDesiredVersion is the concurrency token of a desired state: like YCP's, a hash of the rows, so
+// that every writer moves it.
+func fakeDesiredVersion(desired []ampResource) string {
+	h := md5.New()
+	for _, r := range desired {
+		h.Write([]byte(r.Kind + "\x00" + r.Name + "\x00"))
+		h.Write(r.Spec)
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func fakeID(name string) string {
@@ -196,6 +216,12 @@ func (f *fakeYcp) observed(scope string, desired []ampResource) []ampObserved {
 	return observed
 }
 
+// fastByocConflictRetries makes a refused desired-state write retry without waiting.
+func fastByocConflictRetries(t *testing.T) {
+	byocDesiredConflictBackoff = time.Millisecond
+	t.Cleanup(func() { byocDesiredConflictBackoff = 250 * time.Millisecond })
+}
+
 func copyResources(in []ampResource) []ampResource {
 	out := make([]ampResource, len(in))
 	copy(out, in)
@@ -280,19 +306,42 @@ func (f *fakeYcp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			env.state = byocEnvironmentDeregistered
 			f.write(w, http.StatusNoContent, nil)
 		case sub == "desired" && r.Method == http.MethodGet:
-			f.write(w, http.StatusOK, map[string]interface{}{"resources": env.desired})
+			read := map[string]interface{}{"resources": copyResources(env.desired)}
+			if !f.noVersions {
+				read["version"] = fakeDesiredVersion(env.desired)
+			}
+			f.write(w, http.StatusOK, read)
+			if f.afterDesiredRead != nil {
+				f.afterDesiredRead(f, id)
+			}
 		case sub == "desired" && r.Method == http.MethodPost:
 			var req struct {
-				Resources []ampResource `json:"resources"`
+				Resources       []ampResource `json:"resources"`
+				ExpectedVersion *string       `json:"expected_version"`
 			}
 			_ = json.Unmarshal(body, &req)
+			switch {
+			case f.noVersions && req.ExpectedVersion != nil:
+				f.fail(w, &ycpError{StatusCode: http.StatusBadRequest, Message: `{"code":"VALIDATION_ERROR","message":"unknown field \"expected_version\""}`})
+				return
+			case f.noVersions:
+				// Unconditional, as before optimistic concurrency.
+			case req.ExpectedVersion == nil:
+				// As YCP run with --require-expected-version, so that no write of the provider's
+				// goes without a version.
+				f.fail(w, &ycpError{StatusCode: http.StatusBadRequest, Message: `{"code":"EXPECTED_VERSION_REQUIRED","message":"expected_version is required"}`})
+				return
+			case *req.ExpectedVersion != fakeDesiredVersion(env.desired):
+				f.fail(w, &ycpError{StatusCode: http.StatusConflict, Message: `{"code":"VERSION_CONFLICT","message":"the desired state has changed since it was read"}`})
+				return
+			}
 			bumpGenerations(env.desired, req.Resources)
 			env.desired = req.Resources
 			f.notePasswords("byoc:"+id, env.desired)
 			if f.afterWrite != nil {
 				f.afterWrite(f)
 			}
-			f.write(w, http.StatusAccepted, nil)
+			f.write(w, http.StatusAccepted, map[string]interface{}{"version": fakeDesiredVersion(env.desired)})
 		default:
 			f.fail(w, &ycpError{StatusCode: http.StatusNotFound, Message: "no route"})
 		}
@@ -358,6 +407,7 @@ func newTfHarness(t *testing.T) *tfHarness {
 	t.Setenv("YBM_FF_AMP", "true")
 	ampPollInterval = time.Millisecond
 	t.Cleanup(func() { ampPollInterval = 10 * time.Second })
+	fastByocConflictRetries(t)
 
 	fake := newFakeYcp()
 	server := httptest.NewServer(fake)

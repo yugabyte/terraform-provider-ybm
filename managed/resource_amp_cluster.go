@@ -150,6 +150,8 @@ func resourceAmpClusterRead(ctx context.Context, scope ampScope, clusterName str
 		Extensions:       stringsToTf(status.Config.Extensions, prior.Extensions),
 		BranchPgSettings: mapToTf(derefMap(status.Config.BranchPgSettings), prior.BranchPgSettings),
 		BranchExtensions: stringsToTf(status.Config.BranchExtensions, prior.BranchExtensions),
+		BranchID:         tfString(status.BranchID),
+		BranchState:      tfString(status.BranchState),
 		ForceDestroy:     prior.ForceDestroy,
 		ClusterID:        tfString(status.ClusterID),
 		EnvironmentID:    tfString(env.EnvironmentID),

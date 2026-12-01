@@ -148,6 +148,7 @@ func TestAeonPgClusterLifecycle(t *testing.T) {
 	cluster := mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, config)
 	for attr, want := range map[string]string{
 		"state": "ready", "engine": "postgres", "environment_id": "managed-us-east-1", "cluster_id": fakeID(pool + "/orders"), "account_id": pool,
+		"branch_id": fakeID(pool + "/orders/main"), "branch_state": "ready",
 	} {
 		if got := attrString(t, cluster, attr); got != want {
 			t.Errorf("%s = %q, want %q", attr, got, want)
@@ -533,6 +534,9 @@ func TestByocStoragePoolsAndClusters(t *testing.T) {
 	if attrString(t, states[0], "state") != "ready" || attrString(t, states[0], "storage_pool") != "payments" {
 		t.Errorf("cluster = %v", states[0])
 	}
+	if attrString(t, states[0], "branch_id") != fakeID("payments/a/main") || attrString(t, states[0], "branch_state") != "ready" {
+		t.Errorf("main branch of cluster = %v", states[0])
+	}
 	requirePlanNoop(t, h, "ybm_amp_byoc_cluster", h.read("ybm_amp_byoc_cluster", states[0]), clusterConfig)
 
 	child := map[string]interface{}{"environment_id": "acme", "storage_pool": "payments", "cluster_name": "a"}
@@ -597,8 +601,9 @@ func TestByocStoragePoolsAndClusters(t *testing.T) {
 	if strings.Join(left, ",") != "storage-pool:payments" {
 		t.Errorf("desired state after destroying everything: %v", left)
 	}
-	if _, diags := h.apply("ybm_amp_byoc_storage_pool", tftypes.Value{}, poolConfig); !strings.Contains(diagText(diags), "import it") {
-		t.Errorf("an existing pool was adopted: %s", diagText(diags))
+	if _, diags := h.apply("ybm_amp_byoc_storage_pool", tftypes.Value{}, poolConfig); !strings.Contains(diagText(diags), "import it") ||
+		strings.Contains(diagText(diags), "kept changing") {
+		t.Errorf("an existing pool was adopted, or reported as a conflict with another writer: %s", diagText(diags))
 	}
 	imported := h.read("ybm_amp_byoc_storage_pool", tfObject(t, h.resourceType("ybm_amp_byoc_storage_pool"), map[string]interface{}{"environment_id": "acme", "name": "payments"}))
 	requirePlanNoop(t, h, "ybm_amp_byoc_storage_pool", imported, poolConfig)

@@ -207,6 +207,8 @@ func TestReadAmpCluster(t *testing.T) {
 	}
 	observed := []ampObserved{
 		{Kind: ampKindCluster, ID: "cluster/p/c", State: "ready", Attrs: map[string]string{"id": "amp-uuid", "pg_version": "18", "engine": "postgres"}},
+		{Kind: ampKindBranch, ID: "branch/p/c/main", State: "ready", Attrs: map[string]string{"id": "main-uuid"}},
+		{Kind: ampKindBranch, ID: "branch/p/c/dev", State: "provisioning", Attrs: map[string]string{"id": "dev-uuid"}},
 	}
 	s, found, err := readAmpCluster(desired, observed, "p", "c")
 	if err != nil || !found {
@@ -216,11 +218,18 @@ func TestReadAmpCluster(t *testing.T) {
 	want := ampClusterStatus{
 		Config: ampClusterConfig{PgVersion: 18, Engine: "postgres", Extensions: []string{"vector"},
 			BranchPgSettings: &map[string]string{"work_mem": "32MB", "jit": "off"}, BranchExtensions: []string{"postgis"}},
-		ClusterID: "amp-uuid",
-		State:     "ready",
+		ClusterID:   "amp-uuid",
+		State:       "ready",
+		BranchID:    "main-uuid",
+		BranchState: "ready",
 	}
 	if !reflect.DeepEqual(s, want) {
 		t.Errorf("status = %+v", s)
+	}
+	// Until the agent reports the main branch, it has no ID.
+	s, _, _ = readAmpCluster(desired, observed[:1], "p", "c")
+	if s.BranchID != "" || s.BranchState != "creating" {
+		t.Errorf("unreported main branch: id = %q, state = %q", s.BranchID, s.BranchState)
 	}
 	if _, found, _ := readAmpCluster(desired, observed, "p", "other"); found {
 		t.Error("found a cluster that is not declared")
