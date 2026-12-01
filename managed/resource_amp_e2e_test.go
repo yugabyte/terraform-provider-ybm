@@ -817,8 +817,8 @@ func TestAmpWriterPasswordFollowsWhatTheBranchReports(t *testing.T) {
 // do about it, and nothing is declared in it.
 func TestByocResourcesFailWhenTheAgentNeverEnrolls(t *testing.T) {
 	h := newTfHarness(t)
-	byocEnvironmentReadyTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { byocEnvironmentReadyTimeout = 10 * time.Minute })
+	byocEnvironmentPendingTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { byocEnvironmentPendingTimeout = 10 * time.Minute })
 	h.fake.addByocEnv("fresh", "PENDING")
 
 	for name, config := range map[string]map[string]interface{}{
@@ -836,11 +836,33 @@ func TestByocResourcesFailWhenTheAgentNeverEnrolls(t *testing.T) {
 		t.Errorf("resources were declared in an environment without an agent: %v", desiredNames(desired))
 	}
 
-	// An agent that has enrolled is not reported as missing.
+	// The short limit is only for PENDING. An environment its agent is bringing up is waited on
+	// for as long as an AMP operation may take, here well past the short limit.
+	pool := map[string]interface{}{"environment_id": "fresh", "name": "payments"}
+	h.fake.setByocState("fresh", "ENROLLING")
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		h.fake.setByocState("fresh", "PROVISIONING")
+		time.Sleep(50 * time.Millisecond)
+		h.fake.setByocState("fresh", "READY")
+	}()
+	state := mustApply(t, h, "ybm_amp_byoc_storage_pool", tftypes.Value{}, pool)
+	if diags := h.destroy("ybm_amp_byoc_storage_pool", state); hasErrors(diags) {
+		t.Fatal(diagText(diags))
+	}
+
+	// One that never becomes READY fails with its state, and is not reported as missing an agent.
+	ampOperationTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { ampOperationTimeout = 60 * time.Minute })
 	h.fake.setByocState("fresh", "ATTESTING")
-	_, diags := h.apply("ybm_amp_byoc_storage_pool", tftypes.Value{}, map[string]interface{}{"environment_id": "fresh", "name": "payments"})
-	if !strings.Contains(diagText(diags), "fresh is ATTESTING, not READY") || strings.Contains(diagText(diags), "install_hint") {
-		t.Errorf("a storage pool in an ATTESTING environment: %s", diagText(diags))
+	_, diags := h.apply("ybm_amp_byoc_storage_pool", tftypes.Value{}, withAttrs(pool, map[string]interface{}{"name": "orders"}))
+	for _, want := range []string{"timed out after 150ms", "fresh is ATTESTING, not READY"} {
+		if !strings.Contains(diagText(diags), want) {
+			t.Errorf("a storage pool in an ATTESTING environment: want %q in: %s", want, diagText(diags))
+		}
+	}
+	if strings.Contains(diagText(diags), "install_hint") || strings.Contains(diagText(diags), "enrolled") {
+		t.Errorf("an ATTESTING environment was reported as missing its agent: %s", diagText(diags))
 	}
 }
 
