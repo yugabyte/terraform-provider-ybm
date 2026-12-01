@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -756,10 +757,58 @@ func updateAmpCluster(ctx context.Context, scope ampScope, region, clusterName s
 		}
 	}
 	spec := config.mainBranchSpec(true)
+	// AMP cannot remove an extension from a branch, and a branch that declares fewer than it has
+	// is one AMP cannot converge. The plan-time check goes by the state, which records none for
+	// a cluster that was imported, so the set is checked here against what the main branch has,
+	// before anything is written.
+	if spec.Extensions != nil {
+		declared := map[string]bool{}
+		for _, name := range spec.Extensions {
+			declared[name] = true
+		}
+		var leftOut []string
+		for _, name := range ampMainBranchExtensions(snap, scope.pool(), clusterName) {
+			if !declared[name] {
+				leftOut = append(leftOut, name)
+			}
+		}
+		if len(leftOut) > 0 {
+			return fmt.Errorf("the main branch has extensions %s, which cannot be removed; add them to branch_extensions", strings.Join(leftOut, ", "))
+		}
+	}
 	if spec.PgSettings == nil && spec.Extensions == nil {
 		return nil
 	}
 	return scope.apply(ctx, region, ampIntentUpdate, []ampPatchItem{{Kind: ampKindBranch, Name: mainPath, Spec: spec}})
+}
+
+// ampMainBranchExtensions returns the extensions a cluster's main branch has, sorted: those the
+// cluster was created with or that were declared on the branch since, and those the agent
+// reports for it.
+func ampMainBranchExtensions(snap []ampEnvironmentResources, pool, cluster string) []string {
+	env, ok := ampEnvDeclaring(snap, ampKindCluster, ampClusterName(pool, cluster))
+	if !ok {
+		return nil
+	}
+	has := map[string]bool{}
+	if status, _, err := readAmpCluster(env.Desired, env.Observed, pool, cluster); err == nil {
+		for _, name := range status.Config.BranchExtensions {
+			has[name] = true
+		}
+	}
+	if o, ok := findAmpObserved(env.Observed, ampKindBranch, ampBranchName(pool, cluster, ampDefaultBranch)); ok {
+		for _, name := range strings.Split(o.Attrs["extensions"], ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				has[name] = true
+			}
+		}
+	}
+	names := make([]string, 0, len(has))
+	for name := range has {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // deleteAmpCluster deletes a cluster with its branches and endpoints. Unless forced, it refuses

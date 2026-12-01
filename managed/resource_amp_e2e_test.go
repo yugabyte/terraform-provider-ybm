@@ -713,6 +713,21 @@ func TestAmpClusterExtensionsAreTheMainBranchs(t *testing.T) {
 		}
 		requirePlanNoop(t, h, name, h.read(name, cluster), config)
 
+		// An imported cluster has no extensions in its state, so the plan cannot tell that a set
+		// leaves one out. The apply refuses it before anything is written: AMP cannot remove an
+		// extension, and cannot converge a branch that declares fewer than it has.
+		identity := withAttrs(config, map[string]interface{}{"branch_extensions": nil})
+		imported := h.read(name, tfObject(t, h.resourceType(name), identity))
+		for _, fewer := range [][]string{{}, {"postgis"}} {
+			_, diags := h.apply(name, imported, withAttrs(config, map[string]interface{}{"branch_extensions": fewer}))
+			if !strings.Contains(diagText(diags), "the main branch has extensions vector, which cannot be removed") {
+				t.Errorf("%s: an imported cluster declared with %v: %s", name, fewer, diagText(diags))
+			}
+			if _, mainSpec := specs(); mainSpec["extensions"] != nil {
+				t.Errorf("%s: a refused set was declared: %v", name, mainSpec)
+			}
+		}
+
 		added := withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector", "postgis"}})
 		if p := h.plan(name, cluster, added); hasErrors(p.diags) || p.requiresReplace {
 			t.Errorf("%s: adding an extension: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
@@ -729,6 +744,28 @@ func TestAmpClusterExtensionsAreTheMainBranchs(t *testing.T) {
 			t.Errorf("%s: the cluster's spec was rewritten: extensions = %s", name, got)
 		}
 		requirePlanNoop(t, h, name, h.read(name, cluster), added)
+
+		// A later change of something else keeps the set the main branch declares.
+		resized := withAttrs(added, map[string]interface{}{"branch_pg_settings": map[string]string{"work_mem": "64MB"}})
+		cluster = mustApply(t, h, name, cluster, resized)
+		if _, mainSpec := specs(); len(mainSpec["extensions"].([]interface{})) != 2 || fmt.Sprint(mainSpec["pg_settings"]) != "map[work_mem:64MB]" {
+			t.Errorf("%s: main branch spec after a change of its settings: %v", name, mainSpec)
+		}
+		requirePlanNoop(t, h, name, h.read(name, cluster), resized)
+
+		// A cluster created with no extensions gets its first one the same way, in place.
+		plain := withAttrs(config, map[string]interface{}{"cluster_name": "billing", "branch_extensions": nil})
+		billing := mustApply(t, h, name, tftypes.Value{}, plain)
+		billingID := attrString(t, billing, "cluster_id")
+		withFirst := withAttrs(plain, map[string]interface{}{"branch_extensions": []string{"vector"}})
+		if p := h.plan(name, billing, withFirst); hasErrors(p.diags) || p.requiresReplace {
+			t.Errorf("%s: a first extension: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
+		}
+		billing = mustApply(t, h, name, billing, withFirst)
+		if got := attrString(t, billing, "cluster_id"); got != billingID {
+			t.Errorf("%s: a first extension changed the cluster: cluster_id %s became %s", name, billingID, got)
+		}
+		requirePlanNoop(t, h, name, h.read(name, billing), withFirst)
 	}
 }
 

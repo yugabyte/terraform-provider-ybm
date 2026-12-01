@@ -212,7 +212,7 @@ func TestReadAmpCluster(t *testing.T) {
 	// with, and then they are read from it.
 	desired := []ampResource{
 		{Kind: ampKindCluster, Name: "p/c", Spec: json.RawMessage(`{"extensions":["vector"]}`)},
-		{Kind: ampKindBranch, Name: "p/c/main", Spec: json.RawMessage(`{"pg_settings":{"work_mem":"32MB","jit":"off"},"extensions":["postgis"]}`)},
+		{Kind: ampKindBranch, Name: "p/c/main", Spec: json.RawMessage(`{"pg_settings":{"work_mem":"32MB","jit":"off"},"extensions":["vector","postgis"]}`)},
 	}
 	observed := []ampObserved{
 		{Kind: ampKindCluster, ID: "cluster/p/c", State: "ready", Attrs: map[string]string{"id": "amp-uuid", "pg_version": "18", "engine": "postgres"}},
@@ -226,7 +226,7 @@ func TestReadAmpCluster(t *testing.T) {
 	// What the spec leaves out is read from what AMP applied.
 	want := ampClusterStatus{
 		Config: ampClusterConfig{PgVersion: 18, Engine: "postgres",
-			BranchPgSettings: &map[string]string{"work_mem": "32MB", "jit": "off"}, BranchExtensions: []string{"postgis"}},
+			BranchPgSettings: &map[string]string{"work_mem": "32MB", "jit": "off"}, BranchExtensions: []string{"vector", "postgis"}},
 		ClusterID:   "amp-uuid",
 		State:       "ready",
 		BranchID:    "main-uuid",
