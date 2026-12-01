@@ -258,6 +258,90 @@ func TestByocDesiredChangeConflictIsNotRetried(t *testing.T) {
 	}
 }
 
+// Without force_destroy a delete is refused while the cluster or branch has dependents. Another
+// client may declare one after the provider's snapshot, or between its read and its write, which
+// refuses the write and redoes it. The check is made on the state each write is applied to, so the
+// delete is refused and nothing the other client declared is deleted.
+func TestByocDeleteChecksDependentsOnTheStateItWrites(t *testing.T) {
+	fastByocConflictRetries(t)
+	ctx := context.Background()
+	endpoint := func(name string) ampResource {
+		return ampResource{Kind: ampKindEndpoint, Name: name, Spec: json.RawMessage(`{"role":"read_only"}`), Generation: 1}
+	}
+	fork := ampResource{Kind: ampKindBranch, Name: "pool/orders/feature",
+		Spec: json.RawMessage(`{"parent_branch_id":"` + fakeID("pool/orders/dev") + `"}`), Generation: 1}
+	deleteCluster := func(scope ampScope) error { return deleteAmpCluster(ctx, scope, "", "orders", false) }
+	deleteBranch := func(scope ampScope) error { return deleteAmpBranch(ctx, scope, "orders", "dev", false) }
+	cases := []struct {
+		name     string
+		delete   func(ampScope) error
+		declared ampResource
+		kept     ampResource
+	}{
+		{"cluster with a new endpoint", deleteCluster, endpoint("pool/orders/main/console"), ampResource{Kind: ampKindCluster, Name: "pool/orders"}},
+		{"cluster with a new branch", deleteCluster, ampResource{Kind: ampKindBranch, Name: "pool/orders/console", Generation: 1}, ampResource{Kind: ampKindCluster, Name: "pool/orders"}},
+		{"branch with a new endpoint", deleteBranch, endpoint("pool/orders/dev/console"), ampResource{Kind: ampKindBranch, Name: "pool/orders/dev", Generation: 1}},
+		{"branch with a new fork", deleteBranch, fork, ampResource{Kind: ampKindBranch, Name: "pool/orders/dev", Generation: 1}},
+	}
+	// The delete reads the desired state for its snapshot, then again for each write.
+	for afterRead, when := range map[int]string{1: "after the snapshot", 2: "between the read and the write"} {
+		for _, tc := range cases {
+			afterRead, tc := afterRead, tc
+			t.Run(tc.name+" "+when, func(t *testing.T) {
+				fake := newFakeYcp()
+				fake.addByocEnv("env", "READY")
+				fake.addByocPool("env", "pool")
+				fake.byoc["env"].desired = append(fake.byoc["env"].desired,
+					consoleCluster("pool/orders"), ampResource{Kind: ampKindBranch, Name: "pool/orders/main", Generation: 1})
+				if tc.kept.Kind == ampKindBranch {
+					fake.byoc["env"].desired = append(fake.byoc["env"].desired, tc.kept)
+				}
+				reads := 0
+				fake.afterDesiredRead = func(f *fakeYcp, env string) {
+					if reads++; reads == afterRead {
+						f.byoc[env].desired = append(f.byoc[env].desired, tc.declared)
+					}
+				}
+				scope := newAmpScope(newTestYcpClient(t, fake.ServeHTTP), testAccountID, "env", "pool")
+				err := tc.delete(scope)
+				if err == nil || !strings.Contains(err.Error(), "still has "+tc.declared.Kind+" "+tc.declared.Name) {
+					t.Fatalf("err = %v, want the delete refused for %s", err, tc.declared.Name)
+				}
+				for _, r := range []ampResource{tc.declared, tc.kept} {
+					if _, ok := findAmpDesired(fake.byoc["env"].desired, r.Kind, r.Name); !ok {
+						t.Errorf("%s %s was deleted: %v", r.Kind, r.Name, desiredNames(fake.byoc["env"].desired))
+					}
+				}
+				// Only a write between the read and the write is sent and refused; neither is applied.
+				if got := len(desiredWrites(fake)); got != afterRead-1 {
+					t.Errorf("writes = %d, want %d", got, afterRead-1)
+				}
+			})
+		}
+	}
+
+	// What another client declares elsewhere does not stop the delete: it is redone and keeps it.
+	fake := newFakeYcp()
+	fake.addByocEnv("env", "READY")
+	fake.addByocPool("env", "pool")
+	fake.byoc["env"].desired = append(fake.byoc["env"].desired,
+		consoleCluster("pool/orders"), ampResource{Kind: ampKindBranch, Name: "pool/orders/main", Generation: 1})
+	reads := 0
+	fake.afterDesiredRead = func(f *fakeYcp, env string) {
+		if reads++; reads == 2 {
+			f.byoc[env].desired = append(f.byoc[env].desired, consoleCluster("pool/console"))
+		}
+	}
+	if err := deleteCluster(newAmpScope(newTestYcpClient(t, fake.ServeHTTP), testAccountID, "env", "pool")); err != nil {
+		t.Fatal(err)
+	}
+	desired := fake.byoc["env"].desired
+	_, console := findAmpDesired(desired, ampKindCluster, "pool/console")
+	if len(desired) != 2 || !console {
+		t.Errorf("desired = %v, want the pool and the other client's cluster", desiredNames(desired))
+	}
+}
+
 // A YCP without optimistic concurrency returns no version and rejects the field, so none is sent.
 func TestByocDesiredWriteWithoutAVersion(t *testing.T) {
 	fake := newFakeYcp()

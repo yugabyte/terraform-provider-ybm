@@ -755,17 +755,27 @@ func deleteAmpCluster(ctx context.Context, scope ampScope, region, clusterName s
 	if !ok {
 		return nil
 	}
+	// The delete takes everything under the cluster with it, so the check is also made on the
+	// desired state the delete is applied to: another client may declare an endpoint or a branch
+	// after the snapshot.
+	var check func(desired []ampResource) error
 	if !force {
 		owned := map[string]bool{
 			ampKindCluster + " " + clusterPath:                                       true,
 			ampKindBranch + " " + ampBranchName(pool, clusterName, ampDefaultBranch): true,
 		}
-		if dependents := ampDependents(env, []string{clusterPath}, owned); len(dependents) > 0 {
-			return fmt.Errorf("cluster %s still has %s. Delete them first, or set force_destroy = true and apply "+
-				"before destroying the cluster to delete them with it", clusterName, strings.Join(dependents, ", "))
+		check = func(desired []ampResource) error {
+			if dependents := ampDependents(ampEnvironmentResources{Desired: desired}, []string{clusterPath}, owned); len(dependents) > 0 {
+				return fmt.Errorf("cluster %s still has %s. Delete them first, or set force_destroy = true and apply "+
+					"before destroying the cluster to delete them with it", clusterName, strings.Join(dependents, ", "))
+			}
+			return nil
+		}
+		if err := check(env.Desired); err != nil {
+			return err
 		}
 	}
-	if err := scope.apply(ctx, region, ampIntentDelete, []ampPatchItem{{Kind: ampKindCluster, Name: clusterPath}}); err != nil && !isYcpNotFound(err) {
+	if err := scope.applyIf(ctx, region, ampIntentDelete, []ampPatchItem{{Kind: ampKindCluster, Name: clusterPath}}, check); err != nil && !isYcpNotFound(err) {
 		return err
 	}
 	return waitForAmpGone(ctx, scope, []ampTarget{{Kind: ampKindCluster, Name: clusterPath}})

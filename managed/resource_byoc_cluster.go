@@ -151,7 +151,8 @@ func isYcpConflict(err error) bool {
 // as a whole, so the read and write happen under the environment's lock, which keeps the resources
 // of one apply from conflicting with each other. Other writers (the console, another workspace) are
 // handled by the version: when the set changed between the read and the write, YCP refuses the
-// write, and it is redone from a fresh read, so change may run more than once.
+// write, and it is redone from a fresh read, so change may run more than once. Whatever the write
+// depends on must be checked inside change: only that sees the state the write is applied to.
 func updateByocDesired(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, environmentId string, change func([]ampResource) ([]ampResource, error)) error {
 	unlock := lockByocEnvironment(environmentId)
 	defer unlock()
