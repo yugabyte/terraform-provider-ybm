@@ -269,12 +269,17 @@ func TestAmpCIDRValidator(t *testing.T) {
 		"49.36.48.170/32": "",
 		"10.0.0.5/8":      "", // host bits set: AMP accepts it
 		"2001:db8::/32":   "",
-		"49.36.48.170":    `"49.36.48.170" is not a CIDR block. A prefix length is required, such as 49.36.48.170/32.`,
-		"2001:db8::1":     `"2001:db8::1" is not a CIDR block. A prefix length is required, such as 2001:db8::1/128.`,
-		"10.0.0.0/33":     `"10.0.0.0/33" is not a CIDR block. A prefix length is required, such as 203.0.113.0/24.`,
-		"office":          `"office" is not a CIDR block. A prefix length is required, such as 203.0.113.0/24.`,
-		"":                `"" is not a CIDR block. A prefix length is required, such as 203.0.113.0/24.`,
-		" 10.0.0.0/16":    `" 10.0.0.0/16" is not a CIDR block. A prefix length is required, such as 203.0.113.0/24.`,
+		// A bare address is told the prefix length it needs. One written in IPv6 form is 128 bits
+		// wide even when it holds an IPv4 address, where /32 would be a block of every such address.
+		"49.36.48.170":        `"49.36.48.170" is not a CIDR block. A prefix length is required, such as 49.36.48.170/32.`,
+		"2001:db8::1":         `"2001:db8::1" is not a CIDR block. A prefix length is required, such as 2001:db8::1/128.`,
+		"::ffff:49.36.48.170": `"::ffff:49.36.48.170" is not a CIDR block. A prefix length is required, such as ::ffff:49.36.48.170/128.`,
+		// Anything else that does not parse is not told that it lacks a prefix length.
+		"10.0.0.0/33":  `"10.0.0.0/33" is not a CIDR block, such as 203.0.113.0/24.`,
+		"office":       `"office" is not a CIDR block, such as 203.0.113.0/24.`,
+		"":             `"" is not a CIDR block, such as 203.0.113.0/24.`,
+		" 10.0.0.0/16": `" 10.0.0.0/16" is not a CIDR block. Remove the spaces around it.`,
+		"10.0.0.0/16 ": `"10.0.0.0/16 " is not a CIDR block. Remove the spaces around it.`,
 	} {
 		var resp validator.StringResponse
 		ampCIDRValidator{}.ValidateString(context.Background(), validator.StringRequest{ConfigValue: types.StringValue(value)}, &resp)

@@ -96,16 +96,21 @@ func (ampCIDRValidator) ValidateString(_ context.Context, req validator.StringRe
 	if _, _, err := net.ParseCIDR(value); err == nil {
 		return
 	}
-	example := "203.0.113.0/24"
-	if ip := net.ParseIP(value); ip != nil {
-		// A bare address: the block of just that address is what was meant.
-		example = value + "/32"
-		if ip.To4() == nil {
-			example = value + "/128"
+	detail := fmt.Sprintf("%q is not a CIDR block, such as 203.0.113.0/24.", value)
+	switch {
+	case net.ParseIP(value) != nil:
+		// A bare address: the block of just that address is what was meant. The length goes by
+		// how the address is written, since an IPv4 address written inside an IPv6 one, such as
+		// ::ffff:203.0.113.4, is 128 bits wide.
+		length := "/32"
+		if strings.Contains(value, ":") {
+			length = "/128"
 		}
+		detail = fmt.Sprintf("%q is not a CIDR block. A prefix length is required, such as %s%s.", value, value, length)
+	case strings.TrimSpace(value) != value:
+		detail = fmt.Sprintf("%q is not a CIDR block. Remove the spaces around it.", value)
 	}
-	resp.Diagnostics.AddAttributeError(req.Path, "Invalid CIDR block",
-		fmt.Sprintf("%q is not a CIDR block. A prefix length is required, such as %s.", value, example))
+	resp.Diagnostics.AddAttributeError(req.Path, "Invalid CIDR block", detail)
 }
 
 func ampExtensionsAttribute(description string) schema.Attribute {
