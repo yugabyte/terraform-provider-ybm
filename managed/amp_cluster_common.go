@@ -8,11 +8,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -71,6 +73,39 @@ func ampPgSettingsAttribute(description string) schema.Attribute {
 		ElementType: types.StringType,
 		Optional:    true,
 	}
+}
+
+// ampCIDRValidator checks that a string is a CIDR block, the way AMP parses one. AMP refuses
+// anything else, a bare IP address most often, only after the endpoint is declared, so it is
+// caught here at plan time.
+type ampCIDRValidator struct{}
+
+func (ampCIDRValidator) Description(context.Context) string {
+	return "must be a CIDR block, such as 203.0.113.0/24"
+}
+
+func (v ampCIDRValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (ampCIDRValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	value := req.ConfigValue.ValueString()
+	if _, _, err := net.ParseCIDR(value); err == nil {
+		return
+	}
+	example := "203.0.113.0/24"
+	if ip := net.ParseIP(value); ip != nil {
+		// A bare address: the block of just that address is what was meant.
+		example = value + "/32"
+		if ip.To4() == nil {
+			example = value + "/128"
+		}
+	}
+	resp.Diagnostics.AddAttributeError(req.Path, "Invalid CIDR block",
+		fmt.Sprintf("%q is not a CIDR block. A prefix length is required, such as %s.", value, example))
 }
 
 func ampExtensionsAttribute(description string) schema.Attribute {
@@ -147,9 +182,10 @@ func ampEndpointAttributes() map[string]schema.Attribute {
 			PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown(), stringplanmodifier.RequiresReplaceIfConfigured()},
 		},
 		"allowed_cidrs": schema.SetAttribute{
-			Description: "CIDR blocks allowed to connect to the endpoint. Leave it unset to leave them as they are.",
+			Description: "CIDR blocks allowed to connect to the endpoint, such as 203.0.113.0/24, or 203.0.113.4/32 for one address. Leave it unset to leave them as they are.",
 			ElementType: types.StringType,
 			Optional:    true,
+			Validators:  []validator.Set{setvalidator.ValueStringsAre(ampCIDRValidator{})},
 		},
 		"state": schema.StringAttribute{
 			Description: "The state the endpoint last reported, such as ready or provisioning.",
