@@ -75,9 +75,10 @@ func ampPgSettingsAttribute(description string) schema.Attribute {
 	}
 }
 
-// ampCIDRValidator checks that a string is a CIDR block, the way AMP parses one. AMP refuses
-// anything else, a bare IP address most often, only after the endpoint is declared, so it is
-// caught here at plan time.
+// ampCIDRValidator checks that a string is a CIDR block, with the parse AMP uses. AMP refuses
+// what does not parse, a bare IP address most often, only after the endpoint is declared, so it
+// is caught here at plan time. The check here is a little stricter: AMP trims spaces around an
+// entry and skips an empty one, and both are refused here.
 type ampCIDRValidator struct{}
 
 func (ampCIDRValidator) Description(context.Context) string {
@@ -96,9 +97,11 @@ func (ampCIDRValidator) ValidateString(_ context.Context, req validator.StringRe
 	if _, _, err := net.ParseCIDR(value); err == nil {
 		return
 	}
-	detail := fmt.Sprintf("%q is not a CIDR block, such as 203.0.113.0/24.", value)
-	switch {
-	case net.ParseIP(value) != nil:
+	hint := "A valid one looks like 203.0.113.0/24."
+	trimmed := strings.TrimSpace(value)
+	if _, _, err := net.ParseCIDR(trimmed); err == nil {
+		hint = "Remove the spaces around it."
+	} else if net.ParseIP(value) != nil {
 		// A bare address: the block of just that address is what was meant. The length goes by
 		// how the address is written, since an IPv4 address written inside an IPv6 one, such as
 		// ::ffff:203.0.113.4, is 128 bits wide.
@@ -106,11 +109,9 @@ func (ampCIDRValidator) ValidateString(_ context.Context, req validator.StringRe
 		if strings.Contains(value, ":") {
 			length = "/128"
 		}
-		detail = fmt.Sprintf("%q is not a CIDR block. A prefix length is required, such as %s%s.", value, value, length)
-	case strings.TrimSpace(value) != value:
-		detail = fmt.Sprintf("%q is not a CIDR block. Remove the spaces around it.", value)
+		hint = fmt.Sprintf("A prefix length is required, such as %s%s.", value, length)
 	}
-	resp.Diagnostics.AddAttributeError(req.Path, "Invalid CIDR block", detail)
+	resp.Diagnostics.AddAttributeError(req.Path, "Invalid CIDR block", fmt.Sprintf("%q is not a valid CIDR block. %s", value, hint))
 }
 
 func ampExtensionsAttribute(description string) schema.Attribute {

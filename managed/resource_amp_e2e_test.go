@@ -397,9 +397,10 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 	// A bare address is refused at plan time, for a new endpoint and for a change to one: AMP
 	// would refuse it only after the endpoint is declared.
 	bareAddress := map[string]interface{}{"allowed_cidrs": []string{"10.0.0.0/16", "49.36.48.170"}}
-	requirePlanError(t, h, "ybm_amp_endpoint", replica, withAttrs(replicaConfig, bareAddress), `"49.36.48.170" is not a CIDR block`)
-	requirePlanError(t, h, "ybm_amp_endpoint", tftypes.Value{}, withAttrs(replicaConfig, withAttrs(bareAddress, map[string]interface{}{"endpoint_name": "replica2"})),
-		"such as 49.36.48.170/32")
+	requirePlanError(t, h, "ybm_amp_endpoint", replica, withAttrs(replicaConfig, bareAddress), `"49.36.48.170" is not a valid CIDR block`)
+	if _, diags := h.apply("ybm_amp_endpoint", tftypes.Value{}, withAttrs(replicaConfig, withAttrs(bareAddress, map[string]interface{}{"endpoint_name": "replica2"}))); !strings.Contains(diagText(diags), "such as 49.36.48.170/32") {
+		t.Errorf("a new endpoint with a bare address: %s", diagText(diags))
+	}
 	if managedDeclared(h, "us-east-1", ampKindEndpoint, pool+"/orders/main/replica2") {
 		t.Error("an endpoint with an invalid CIDR block was declared")
 	}
