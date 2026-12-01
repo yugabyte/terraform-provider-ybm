@@ -38,10 +38,9 @@ func (r *resourceByocStoragePool) Schema(_ context.Context, _ resource.SchemaReq
 			},
 			"name": ampNameAttribute("The name of the storage pool, unique within the environment. Changing it forces a new storage pool."),
 			"owner_user_id": schema.StringAttribute{
-				Description:   "The UUID of the pool's owner, which the environment's agent creates. Defaults to the account ID. Changing it forces a new storage pool.",
-				Optional:      true,
+				Description:   "The UUID of the pool's owner, which the environment's agent creates. A pool created here is owned by the account.",
 				Computed:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown(), stringplanmodifier.RequiresReplaceIfConfigured()},
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"state": schema.StringAttribute{
 				Description: "The state the storage pool last reported.",
@@ -86,7 +85,6 @@ func (r resourceByocStoragePool) Create(ctx context.Context, req resource.Create
 		return
 	}
 	environmentId, name := plan.EnvironmentID.ValueString(), plan.Name.ValueString()
-	owner := stringOr(plan.OwnerUserID, accountId)
 	if err := waitForActiveByocEnvironment(ctx, r.p.client, accountId, environmentId); err != nil {
 		resp.Diagnostics.AddError("Environment "+environmentId+" cannot run clusters", err.Error())
 		return
@@ -97,7 +95,7 @@ func (r resourceByocStoragePool) Create(ctx context.Context, req resource.Create
 			return nil, &ycpError{StatusCode: http.StatusConflict, Message: fmt.Sprintf(
 				"storage pool %s already exists in environment %s; import it with terraform import", name, environmentId)}
 		}
-		return applyAmpIntent(desired, ampIntentCreate, []ampPatchItem{{Kind: ampKindStoragePool, Name: name, Spec: ampStoragePoolSpec{OwnerUserID: owner}}})
+		return applyAmpIntent(desired, ampIntentCreate, []ampPatchItem{{Kind: ampKindStoragePool, Name: name, Spec: ampStoragePoolSpec{OwnerUserID: accountId}}})
 	})
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create storage pool "+name, err.Error())

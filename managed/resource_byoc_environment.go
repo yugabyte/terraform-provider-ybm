@@ -44,6 +44,11 @@ func (r *resourceByocEnvironment) Schema(_ context.Context, _ resource.SchemaReq
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 			},
+			"environment_uuid": schema.StringAttribute{
+				Description:   "The UUID of the environment.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
+			},
 			"name": schema.StringAttribute{
 				Description: "The name of the environment, 3 to 60 characters. Its environment_id is derived from it: lowercased, " +
 					"with spaces, underscores and slashes turned into hyphens. A change that derives the same ID, such as the case, " +
@@ -57,8 +62,10 @@ func (r *resourceByocEnvironment) Schema(_ context.Context, _ resource.SchemaReq
 				Computed:    true,
 			},
 			"placement": schema.StringAttribute{
-				Description: "Where the environment runs, which the install command passes to the agent. Defaults to cloud. " +
-					"It only applies when the environment is registered.",
+				Description: "Where the environment runs. Defaults to cloud. The environment is registered with it, and install_hint passes it " +
+					"to the agent; once the agent enrolls, the environment has the placement its agent was installed with. " +
+					"So a change here reaches a registered environment only when its agent is installed again with the new value, " +
+					"as when the agent's install reads this attribute.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
@@ -112,23 +119,37 @@ func byocEnvironmentID(name string) string {
 }
 
 // ModifyPlan replaces the environment only for a name that derives another ID, since a
-// replacement revokes the agent's key and the old name stays claimed.
+// replacement revokes the agent's key and the old name stays claimed. It warns about a change of
+// placement: YCP takes one at registration and afterwards from the agent's enrollment, so the apply
+// only records it, and the environment changes when its agent is installed again with it.
 func (r resourceByocEnvironment) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
 	}
-	var name, environmentId types.String
+	var name, environmentId, placement, registeredPlacement types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("name"), &name)...)
 	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("environment_id"), &environmentId)...)
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("placement"), &placement)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("placement"), &registeredPlacement)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	if name.IsUnknown() || byocEnvironmentID(name.ValueString()) != environmentId.ValueString() {
+		// A new environment is registered with the planned placement.
 		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("name"))
+		return
+	}
+	if known(placement.IsNull(), placement.IsUnknown()) && !registeredPlacement.IsNull() && !placement.Equal(registeredPlacement) {
+		resp.Diagnostics.AddAttributeWarning(path.Root("placement"), "Placement changes with the agent",
+			fmt.Sprintf("Environment %s is already registered, and it has the placement its agent was installed with. "+
+				"Changing placement from %q to %q here is only recorded: the environment changes when its agent is installed again "+
+				"with the new placement, as when the agent's install reads this attribute.",
+				environmentId.ValueString(), registeredPlacement.ValueString(), placement.ValueString()))
 	}
 }
 
 type ycpEnvironment struct {
+	UUID        string        `json:"uuid"`
 	ID          string        `json:"id"`
 	AccountID   string        `json:"account_id"`
 	Placement   string        `json:"placement"`
@@ -145,16 +166,17 @@ func byocEnvironmentToState(accountId string, name string, env ycpEnvironment, a
 		installHint = env.InstallHint
 	}
 	return ByocEnvironment{
-		AccountID:     types.StringValue(accountId),
-		EnvironmentID: types.StringValue(env.ID),
-		Name:          types.StringValue(name),
-		Region:        tfString(env.Region),
-		Placement:     tfString(env.Placement),
-		State:         tfString(env.State),
-		Provider:      tfString(env.Provider),
-		K8sVersion:    tfString(env.K8sVersion),
-		AgentApiKey:   apiKey,
-		InstallHint:   tfString(installHint),
+		AccountID:       types.StringValue(accountId),
+		EnvironmentID:   types.StringValue(env.ID),
+		EnvironmentUUID: tfString(env.UUID),
+		Name:            types.StringValue(name),
+		Region:          tfString(env.Region),
+		Placement:       tfString(env.Placement),
+		State:           tfString(env.State),
+		Provider:        tfString(env.Provider),
+		K8sVersion:      tfString(env.K8sVersion),
+		AgentApiKey:     apiKey,
+		InstallHint:     tfString(installHint),
 	}
 }
 
@@ -266,8 +288,8 @@ func (r resourceByocEnvironment) Read(ctx context.Context, req resource.ReadRequ
 	resp.Diagnostics.Append(resp.State.Set(ctx, &newState)...)
 }
 
-// Update records a name that derives the same ID and a placement, which only applies at
-// registration, and refreshes the computed attributes.
+// Update records a name that derives the same ID and a placement, which reaches the environment
+// through its agent's install (see ModifyPlan), and refreshes the computed attributes.
 func (r resourceByocEnvironment) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, state ByocEnvironment
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)

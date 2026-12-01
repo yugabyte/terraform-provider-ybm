@@ -27,7 +27,10 @@ import (
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
 
-const byocEnvironmentReady = "READY"
+const (
+	byocEnvironmentPending = "PENDING"
+	byocEnvironmentReady   = "READY"
+)
 
 // Environment states in which the agent will never act on desired state.
 var byocInactiveStates = map[string]string{
@@ -200,11 +203,22 @@ func mustMarshal(v interface{}) json.RawMessage {
 	return b
 }
 
-// waitForActiveByocEnvironment waits for the environment's agent to enroll, so the environment,
-// the agent's install and the cluster can all come from one apply. It fails at once for an
-// environment whose agent will never act on desired state.
+// byocEnvironmentPendingTimeout is how long a resource waits for an environment that is still
+// PENDING, which is one whose agent was never installed. It is far shorter than an AMP operation
+// may take: an agent installed in the same apply reports within minutes, and one that was never
+// installed should fail the apply, not hold it for an hour. A var so tests can time out without
+// waiting.
+var byocEnvironmentPendingTimeout = 10 * time.Minute
+
+// waitForActiveByocEnvironment waits for the environment to become READY, so the environment, the
+// agent's install and the cluster can all come from one apply. It fails at once for an environment
+// whose agent will never act on desired state, and after byocEnvironmentPendingTimeout for one
+// that is still PENDING. Once the environment has left PENDING its agent is bringing it up, which
+// may take as long as any AMP operation.
 func waitForActiveByocEnvironment(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, environmentId string) error {
-	return ampPoll(ctx, "environment "+environmentId+" to become READY", func(ctx context.Context) (string, error) {
+	what := "environment " + environmentId + " to become " + byocEnvironmentReady
+	started := time.Now()
+	return ampPoll(ctx, what, func(ctx context.Context) (string, error) {
 		env, err := getByocEnvironment(ctx, apiClient, accountId, environmentId)
 		if err != nil {
 			return "", err
@@ -212,8 +226,16 @@ func waitForActiveByocEnvironment(ctx context.Context, apiClient *openapiclient.
 		if reason, inactive := byocInactiveStates[env.State]; inactive {
 			return "", fmt.Errorf("environment %s is %s: %s", environmentId, env.State, reason)
 		}
+		if env.State == byocEnvironmentPending {
+			status := fmt.Sprintf("environment %s is %s, so its agent has not reported yet. Install the agent with the environment's install_hint, "+
+				"or make this resource depend on the one that installs it, and apply again", environmentId, env.State)
+			if time.Since(started) >= byocEnvironmentPendingTimeout {
+				return "", fmt.Errorf("timed out after %v waiting for %s; last status: %s", byocEnvironmentPendingTimeout, what, status)
+			}
+			return status, nil
+		}
 		if env.State != byocEnvironmentReady {
-			return fmt.Sprintf("environment %s is %s; install its agent with the environment's install_hint", environmentId, env.State), nil
+			return fmt.Sprintf("environment %s is %s, not %s", environmentId, env.State, byocEnvironmentReady), nil
 		}
 		return "", nil
 	})

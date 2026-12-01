@@ -674,16 +674,17 @@ type ByocStoragePool struct {
 }
 
 type ByocEnvironment struct {
-	AccountID     types.String `tfsdk:"account_id"`
-	EnvironmentID types.String `tfsdk:"environment_id"`
-	Name          types.String `tfsdk:"name"`
-	Region        types.String `tfsdk:"region"`
-	Placement     types.String `tfsdk:"placement"`
-	State         types.String `tfsdk:"state"`
-	Provider      types.String `tfsdk:"cloud_provider"`
-	K8sVersion    types.String `tfsdk:"k8s_version"`
-	AgentApiKey   types.String `tfsdk:"agent_api_key"`
-	InstallHint   types.String `tfsdk:"install_hint"`
+	AccountID       types.String `tfsdk:"account_id"`
+	EnvironmentID   types.String `tfsdk:"environment_id"`
+	EnvironmentUUID types.String `tfsdk:"environment_uuid"`
+	Name            types.String `tfsdk:"name"`
+	Region          types.String `tfsdk:"region"`
+	Placement       types.String `tfsdk:"placement"`
+	State           types.String `tfsdk:"state"`
+	Provider        types.String `tfsdk:"cloud_provider"`
+	K8sVersion      types.String `tfsdk:"k8s_version"`
+	AgentApiKey     types.String `tfsdk:"agent_api_key"`
+	InstallHint     types.String `tfsdk:"install_hint"`
 }
 
 type AmpBranch struct {
