@@ -62,7 +62,7 @@ func ampClusterConfigFromPlan(plan AmpCluster, prior *AmpCluster) ampClusterConf
 	if prior != nil {
 		priorPg = prior.BranchPgSettings
 	}
-	return newAmpClusterConfig(plan.PgVersion, plan.Engine, plan.Extensions, plan.BranchPgSettings, plan.BranchExtensions, priorPg)
+	return newAmpClusterConfig(plan.PgVersion, plan.Engine, plan.BranchPgSettings, plan.BranchExtensions, priorPg)
 }
 
 func (r resourceAmpCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -147,7 +147,6 @@ func resourceAmpClusterRead(ctx context.Context, scope ampScope, clusterName str
 		Region:           types.StringValue(env.Region),
 		PgVersion:        tfInt64(status.Config.PgVersion),
 		Engine:           tfString(status.Config.Engine),
-		Extensions:       stringsToTf(status.Config.Extensions, prior.Extensions),
 		BranchPgSettings: mapToTf(derefMap(status.Config.BranchPgSettings), prior.BranchPgSettings),
 		BranchExtensions: stringsToTf(status.Config.BranchExtensions, prior.BranchExtensions),
 		BranchID:         tfString(status.BranchID),

@@ -145,14 +145,18 @@ func TestAmpEndpointSpecLeavesUnsetValuesToTheService(t *testing.T) {
 
 func TestAmpClusterConfigLeavesUnsetValuesToTheService(t *testing.T) {
 	nullMap := types.MapNull(types.StringType)
-	c := newAmpClusterConfig(types.Int64Unknown(), types.StringUnknown(), nil, nullMap, nil, nullMap)
+	c := newAmpClusterConfig(types.Int64Unknown(), types.StringUnknown(), nullMap, nil, nullMap)
 	if b, _ := json.Marshal(c.clusterSpec()); string(b) != `{}` {
 		t.Errorf("cluster spec = %s", b)
 	}
 	if b, _ := json.Marshal(c.mainBranchSpec(true)); string(b) != `{}` {
 		t.Errorf("main branch spec = %s", b)
 	}
-	c = newAmpClusterConfig(types.Int64Value(17), types.StringValue("postgres"), nil, nullMap, []types.String{types.StringValue("vector")}, nullMap)
+	c = newAmpClusterConfig(types.Int64Value(17), types.StringValue("postgres"), nullMap, []types.String{types.StringValue("vector")}, nullMap)
+	// Extensions are never part of the cluster's spec, which cannot be changed once it is created.
+	if b, _ := json.Marshal(c.clusterSpec()); string(b) != `{"pg_version":17,"engine":"postgres"}` {
+		t.Errorf("cluster spec = %s", b)
+	}
 	if b, _ := json.Marshal(c.mainBranchSpec(false)); string(b) != `{}` {
 		t.Errorf("a new main branch got extensions: %s", b)
 	}
@@ -203,6 +207,8 @@ func TestAmpResourceProgress(t *testing.T) {
 }
 
 func TestReadAmpCluster(t *testing.T) {
+	// The cluster's own extensions, as a console or an older provider declares them, are not read:
+	// they only seeded the main branch's.
 	desired := []ampResource{
 		{Kind: ampKindCluster, Name: "p/c", Spec: json.RawMessage(`{"extensions":["vector"]}`)},
 		{Kind: ampKindBranch, Name: "p/c/main", Spec: json.RawMessage(`{"pg_settings":{"work_mem":"32MB","jit":"off"},"extensions":["postgis"]}`)},
@@ -218,7 +224,7 @@ func TestReadAmpCluster(t *testing.T) {
 	}
 	// What the spec leaves out is read from what AMP applied.
 	want := ampClusterStatus{
-		Config: ampClusterConfig{PgVersion: 18, Engine: "postgres", Extensions: []string{"vector"},
+		Config: ampClusterConfig{PgVersion: 18, Engine: "postgres",
 			BranchPgSettings: &map[string]string{"work_mem": "32MB", "jit": "off"}, BranchExtensions: []string{"postgis"}},
 		ClusterID:   "amp-uuid",
 		State:       "ready",

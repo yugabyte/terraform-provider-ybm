@@ -215,10 +215,12 @@ type ampStoragePoolSpec struct {
 	OwnerUserID string `json:"owner_user_id"`
 }
 
+// ampClusterSpec is the part of a cluster's spec the provider sets. A cluster's spec cannot be
+// changed once it is created, and its extensions only seed the main branch's, so extensions are
+// declared on the main branch, where they can be added in place.
 type ampClusterSpec struct {
-	PgVersion  int64    `json:"pg_version,omitempty"`
-	Engine     string   `json:"engine,omitempty"`
-	Extensions []string `json:"extensions,omitempty"`
+	PgVersion int64  `json:"pg_version,omitempty"`
+	Engine    string `json:"engine,omitempty"`
 }
 
 type ampEndpointSpec struct {

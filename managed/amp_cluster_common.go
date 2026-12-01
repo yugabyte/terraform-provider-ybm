@@ -21,7 +21,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -207,12 +206,6 @@ func ampClusterAttributes() map[string]schema.Attribute {
 			Validators:    []validator.String{stringvalidator.OneOf(ampEngines...)},
 			PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown(), stringplanmodifier.RequiresReplaceIfConfigured()},
 		},
-		"extensions": schema.SetAttribute{
-			Description:   "Extensions to install in the cluster. Changing it forces a new cluster; use branch_extensions to add extensions to the main branch in place.",
-			ElementType:   types.StringType,
-			Optional:      true,
-			PlanModifiers: []planmodifier.Set{setplanmodifier.RequiresReplace()},
-		},
 		"cluster_id": schema.StringAttribute{
 			Description:   "The ID of the cluster. Set a branch's or endpoint's cluster_id to it so that replacing the cluster replaces them too.",
 			Computed:      true,
@@ -224,7 +217,7 @@ func ampClusterAttributes() map[string]schema.Attribute {
 		},
 		"branch_pg_settings": ampPgSettingsAttribute(
 			"PostgreSQL settings of the main branch, such as work_mem. They apply to every endpoint on main; an endpoint's own pg_settings override them."),
-		"branch_extensions": ampExtensionsAttribute("Extensions to install in the main branch."),
+		"branch_extensions": ampExtensionsAttribute("Extensions to install in the main branch. A branch forked from main starts with them."),
 		"branch_id": schema.StringAttribute{
 			Description:   "The ID of the main branch.",
 			Computed:      true,
@@ -257,7 +250,6 @@ type ampEndpointConfig struct {
 type ampClusterConfig struct {
 	PgVersion        int64
 	Engine           string
-	Extensions       []string
 	BranchPgSettings *map[string]string
 	BranchExtensions []string
 }
@@ -296,11 +288,10 @@ func newAmpEndpointConfig(role string, plan AmpEndpoint, prior *AmpEndpoint) (am
 	return c, nil
 }
 
-func newAmpClusterConfig(pgVersion types.Int64, engine types.String, extensions []types.String,
+func newAmpClusterConfig(pgVersion types.Int64, engine types.String,
 	branchPgSettings types.Map, branchExtensions []types.String, priorBranchPgSettings types.Map) ampClusterConfig {
 	c := ampClusterConfig{
 		Engine:           stringOr(engine, ""),
-		Extensions:       stringsFromTf(extensions),
 		BranchPgSettings: managedMap(branchPgSettings, priorBranchPgSettings),
 		BranchExtensions: stringsFromTf(branchExtensions),
 	}
@@ -416,7 +407,7 @@ func ampDefaultMemory(cpu string) (string, error) {
 }
 
 func (c ampClusterConfig) clusterSpec() ampClusterSpec {
-	return ampClusterSpec{PgVersion: c.PgVersion, Engine: c.Engine, Extensions: c.Extensions}
+	return ampClusterSpec{PgVersion: c.PgVersion, Engine: c.Engine}
 }
 
 // mainBranchSpec returns the main branch's spec. A new branch takes no extensions, so they are
@@ -660,7 +651,6 @@ func readAmpCluster(desired []ampResource, observed []ampObserved, pool, cluster
 	}
 	s.Config.PgVersion = cs.PgVersion
 	s.Config.Engine = cs.Engine
-	s.Config.Extensions = cs.Extensions
 	s.State = "creating"
 	if o, ok := findAmpObserved(observed, ampKindCluster, ampClusterName(pool, cluster)); ok {
 		s.ClusterID = o.Attrs["id"]

@@ -238,16 +238,21 @@ func TestAeonPgClusterLifecycle(t *testing.T) {
 	}
 	requirePlanNoop(t, h, "ybm_amp_endpoint", h.read("ybm_amp_endpoint", primary), primaryConfig)
 
-	// Extensions are a set, can be added but not removed, and only the cluster's force a replacement.
+	// Extensions are a set, and can be added but not removed. Adding one never replaces the cluster.
+	clusterID := attrString(t, cluster, "cluster_id")
 	config["branch_extensions"] = []string{"postgis", "vector"}
+	if p := h.plan("ybm_amp_cluster", cluster, config); hasErrors(p.diags) || p.requiresReplace {
+		t.Errorf("adding an extension: replace = %v, %s", p.requiresReplace, diagText(p.diags))
+	}
 	cluster = mustApply(t, h, "ybm_amp_cluster", cluster, config)
+	if got := attrString(t, cluster, "cluster_id"); got != clusterID {
+		t.Errorf("adding an extension changed the cluster: cluster_id %s became %s", clusterID, got)
+	}
 	requirePlanNoop(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector", "postgis"}}))
 	requirePlanError(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector"}}),
 		"Extension postgis cannot be removed")
-	for attr, v := range map[string]interface{}{"pg_version": 17, "extensions": []string{"vector"}} {
-		if p := h.plan("ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{attr: v})); !p.requiresReplace {
-			t.Errorf("a %s change does not force a replacement", attr)
-		}
+	if p := h.plan("ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"pg_version": 17})); !p.requiresReplace {
+		t.Error("a pg_version change does not force a replacement")
 	}
 
 	// Replacing the cluster gives it an unknown cluster_id, which replaces its endpoints too.
@@ -663,6 +668,88 @@ func TestByocClusterWaitsForTheAgent(t *testing.T) {
 		"branch_pg_settings": map[string]string{"work_mem": "64MB"},
 	})); !strings.Contains(diagText(diags), "DRAINING") {
 		t.Errorf("a cluster was updated in a draining environment: %s", diagText(diags))
+	}
+}
+
+// A cluster has one set of extensions, its main branch's, declared as branch_extensions and added
+// in place. A cluster whose own spec carries extensions, as an older provider or a console
+// declares them, is neither replaced nor rewritten, and a state that recorded them still loads.
+func TestAmpClusterExtensionsAreTheMainBranchs(t *testing.T) {
+	h := newTfHarness(t)
+	h.fake.addByocEnv("acme", "READY")
+	h.fake.addByocPool("acme", "payments")
+
+	for name, config := range map[string]map[string]interface{}{
+		"ybm_amp_cluster":      {"cluster_name": "orders", "region": "us-east-1"},
+		"ybm_amp_byoc_cluster": {"environment_id": "acme", "storage_pool": "payments", "cluster_name": "orders"},
+	} {
+		for _, a := range h.schema(name).Block.Attributes {
+			if a.Name == "extensions" {
+				t.Errorf("%s still has extensions, which forces a new cluster when one is added", name)
+			}
+		}
+		clusterSpec := func() map[string]interface{} {
+			if name == "ybm_amp_byoc_cluster" {
+				spec, _ := byocSpec(t, h, "acme", ampKindCluster, "payments/orders")
+				return spec
+			}
+			return managedSpec(t, h, "us-east-1", ampKindCluster, testAccountID+"/orders")
+		}
+		mainSpec := func() map[string]interface{} {
+			if name == "ybm_amp_byoc_cluster" {
+				spec, _ := byocSpec(t, h, "acme", ampKindBranch, "payments/orders/main")
+				return spec
+			}
+			return managedSpec(t, h, "us-east-1", ampKindBranch, testAccountID+"/orders/main")
+		}
+
+		cluster := mustApply(t, h, name, tftypes.Value{}, config)
+		clusterID := attrString(t, cluster, "cluster_id")
+		// As an older provider created it: the extensions are in the cluster's own spec.
+		h.fake.mu.Lock()
+		for i, r := range h.fake.managed["us-east-1"] {
+			if name == "ybm_amp_cluster" && r.Kind == ampKindCluster {
+				h.fake.managed["us-east-1"][i].Spec = json.RawMessage(`{"extensions":["vector"]}`)
+			}
+		}
+		for i, r := range h.fake.byoc["acme"].desired {
+			if name == "ybm_amp_byoc_cluster" && r.Kind == ampKindCluster {
+				h.fake.byoc["acme"].desired[i].Spec = json.RawMessage(`{"extensions":["vector"]}`)
+			}
+		}
+		h.fake.mu.Unlock()
+
+		// Its state, which recorded them, loads without them.
+		typ := h.resourceType(name)
+		upgraded, err := h.srv.UpgradeResourceState(context.Background(), &tfprotov6.UpgradeResourceStateRequest{
+			TypeName: name, RawState: &tfprotov6.RawState{JSON: []byte(`{"cluster_name":"orders","cluster_id":"` + clusterID + `","extensions":["vector"]}`)},
+		})
+		if err != nil || hasErrors(upgraded.Diagnostics) {
+			t.Fatalf("%s: a state with extensions: %v %s", name, err, diagText(upgraded.Diagnostics))
+		}
+		if loaded, err := upgraded.UpgradedState.Unmarshal(typ); err != nil || attrString(t, loaded, "cluster_id") != clusterID {
+			t.Errorf("%s: the loaded state: %v %v", name, loaded, err)
+		}
+
+		// Its extensions are not drift, and declaring them on the main branch is an update in place
+		// that leaves the cluster's spec as it was.
+		cluster = h.read(name, cluster)
+		requirePlanNoop(t, h, name, cluster, config)
+		withExtensions := withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector", "postgis"}})
+		if p := h.plan(name, cluster, withExtensions); hasErrors(p.diags) || p.requiresReplace {
+			t.Errorf("%s: declaring the extensions: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
+		}
+		cluster = mustApply(t, h, name, cluster, withExtensions)
+		if got := attrString(t, cluster, "cluster_id"); got != clusterID {
+			t.Errorf("%s: declaring the extensions changed the cluster: cluster_id %s became %s", name, clusterID, got)
+		}
+		if got := fmt.Sprint(mainSpec()["extensions"]); got != "[vector postgis]" && got != "[postgis vector]" {
+			t.Errorf("%s: main branch extensions = %s", name, got)
+		}
+		if got := fmt.Sprint(clusterSpec()["extensions"]); got != "[vector]" {
+			t.Errorf("%s: the cluster's spec was rewritten: extensions = %s", name, got)
+		}
+		requirePlanNoop(t, h, name, cluster, withExtensions)
 	}
 }
 
