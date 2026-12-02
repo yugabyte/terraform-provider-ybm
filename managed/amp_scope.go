@@ -257,7 +257,7 @@ type ampTarget struct {
 	Name string
 }
 
-// ampRetryLimit is how long waitForAmp waits out a resource that AMP keeps refusing with a 503.
+// ampRetryLimit is how long a wait waits out a resource that AMP keeps refusing with a 503.
 // The refusal is meant to clear within moments, and one that does not is taken to be stuck. A
 // var so tests can run out of it without waiting.
 var ampRetryLimit = 10 * time.Minute
@@ -267,6 +267,28 @@ var ampRetryLimit = 10 * time.Minute
 // moments away, and the resource reads error until a retry succeeds.
 func ampRetried(o ampObserved) bool {
 	return o.State == ampStateError && strings.Contains(o.Error, "HTTP 503:")
+}
+
+// ampRetryClock times, for each resource, how long AMP has kept refusing it with a 503 that is
+// retried. Between retries a resource reads error and during one creating or updating, so a
+// refusal ends only when it reads anything else.
+type ampRetryClock map[string]time.Time
+
+// check returns an error once the resource has been refused for longer than ampRetryLimit.
+func (c ampRetryClock) check(o ampObserved) error {
+	switch {
+	case ampRetried(o):
+		if _, seen := c[o.ID]; !seen {
+			c[o.ID] = time.Now()
+		}
+		if time.Since(c[o.ID]) > ampRetryLimit {
+			return fmt.Errorf("%s is still refused after being retried for %v: %s", strings.Replace(o.ID, "/", " ", 1), ampRetryLimit, o.Error)
+		}
+	case o.State == "creating" || o.State == "updating":
+	default:
+		delete(c, o.ID)
+	}
+	return nil
 }
 
 // ampResourceProgress reports whether a resource has converged on its desired generation, what it
@@ -337,8 +359,7 @@ func waitForAmp(ctx context.Context, scope ampScope, targets []ampTarget) error 
 	if scope.isByoc() {
 		what += " (check that the environment's agent is running)"
 	}
-	// When each target was first seen refused with a 503 that is retried.
-	retried := map[ampTarget]time.Time{}
+	retried := ampRetryClock{}
 	return ampPoll(ctx, what, func(ctx context.Context) (string, error) {
 		snap, err := scope.snapshot(ctx)
 		if err != nil {
@@ -349,12 +370,9 @@ func waitForAmp(ctx context.Context, scope ampScope, targets []ampTarget) error 
 			if !ok {
 				return "", fmt.Errorf("%s %s is not declared", t.Kind, t.Name)
 			}
-			if o, ok := findAmpObserved(env.Observed, t.Kind, t.Name); ok && ampRetried(o) {
-				if _, seen := retried[t]; !seen {
-					retried[t] = time.Now()
-				}
-				if time.Since(retried[t]) > ampRetryLimit {
-					return "", fmt.Errorf("%s %s is still refused after being retried for %v: %s", t.Kind, t.Name, ampRetryLimit, o.Error)
+			if o, ok := findAmpObserved(env.Observed, t.Kind, t.Name); ok {
+				if err := retried.check(o); err != nil {
+					return "", err
 				}
 			}
 			done, waitingOn, err := ampResourceProgress(env.Desired, env.Observed, t.Kind, t.Name)

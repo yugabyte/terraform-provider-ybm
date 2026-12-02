@@ -120,6 +120,7 @@ func waitForAmpParentWriter(ctx context.Context, scope ampScope, clusterName, pa
 	pool := scope.pool()
 	parentPath := ampBranchName(pool, clusterName, parent)
 	started := time.Now()
+	retried := ampRetryClock{}
 	return ampPoll(ctx, "a read_write endpoint on branch "+parent, func(ctx context.Context) (string, error) {
 		snap, err := scope.snapshot(ctx)
 		if err != nil {
@@ -157,7 +158,13 @@ func waitForAmpParentWriter(ctx context.Context, scope ampScope, clusterName, pa
 				"Create a read_write endpoint on %s before this branch or in the same apply, or set fork_point_lsn. %s",
 				parent, clusterName, parent, ampDependsOnHint)
 		}
-		done, waitingOn, err := ampResourceProgress(env.Desired, env.Observed, ampKindEndpoint, writer)
+		if o, ok := findAmpObserved(env.Observed, ampKindEndpoint, writer); ok {
+			err = retried.check(o)
+		}
+		done, waitingOn, progressErr := ampResourceProgress(env.Desired, env.Observed, ampKindEndpoint, writer)
+		if err == nil {
+			err = progressErr
+		}
 		if err != nil {
 			return "", fmt.Errorf("the read_write endpoint of branch %s, which this branch is forked from, did not become ready: %v", parent, err)
 		}

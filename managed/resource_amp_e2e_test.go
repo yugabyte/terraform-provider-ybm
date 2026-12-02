@@ -1008,6 +1008,27 @@ func TestAmpBranchWaitsForItsParentsWriter(t *testing.T) {
 	if !strings.Contains(diagText(diags), "is still refused after being retried for 100ms: HTTP 503") {
 		t.Errorf("a branch AMP keeps refusing: %s", diagText(diags))
 	}
+	// So is a parent's read_write endpoint that AMP keeps refusing.
+	h.fake.mu.Lock()
+	h.fake.managed["us-east-1"] = append(h.fake.managed["us-east-1"],
+		ampResource{Kind: ampKindEndpoint, Name: pool + "/orders/staging/writer", Spec: json.RawMessage(`{"role":"read_write"}`), Generation: 1})
+	h.fake.mu.Unlock()
+	setHook(func(observed []ampObserved) {
+		for i := range observed {
+			if observed[i].ID == ampKindEndpoint+"/"+pool+"/orders/staging/writer" {
+				observed[i].State, observed[i].Error = ampStateError, "HTTP 503: the controller is busy (service_unavailable)"
+			}
+		}
+	})
+	_, diags = h.apply("ybm_amp_branch", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "branch_name": "waits", "parent_branch": "staging"})
+	for _, want := range []string{"the read_write endpoint of branch staging", "is still refused after being retried for 100ms: HTTP 503"} {
+		if !strings.Contains(diagText(diags), want) {
+			t.Errorf("a fork of a branch whose read_write endpoint AMP keeps refusing: want %q in: %s", want, diagText(diags))
+		}
+	}
+	h.fake.mu.Lock()
+	h.fake.managed["us-east-1"] = withoutAmpSubtree(h.fake.managed["us-east-1"], pool+"/orders/staging/writer")
+	h.fake.mu.Unlock()
 	setHook(nil)
 
 	// A fork of a branch with no read_write endpoint needs its fork point given.
