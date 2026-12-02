@@ -149,7 +149,7 @@ func (r resourceByocEnvironment) ModifyPlan(ctx context.Context, req resource.Mo
 // registered environment has. YCP takes both only at registration: it keeps just the ID derived
 // from the name, and has no update for the placement. After an import, which knows only the ID,
 // any name may be recorded; ModifyPlan has already replaced the environment for one that derives
-// another ID. Unknown values are left for Update to check.
+// another ID, or one that is unknown. An unknown placement is left for Update to check.
 func refuseByocEnvironmentEdits(diags *diag.Diagnostics, state, plan ByocEnvironment, imported bool) {
 	environmentId := state.EnvironmentID.ValueString()
 	if !imported && known(state.Name.IsNull(), state.Name.IsUnknown()) && known(plan.Name.IsNull(), plan.Name.IsUnknown()) &&
@@ -308,7 +308,8 @@ func (r resourceByocEnvironment) Read(ctx context.Context, req resource.ReadRequ
 }
 
 // Update records the name after an import and refreshes the computed attributes. It refuses a
-// name or placement that was unknown at plan time and differs from the environment's.
+// placement that was unknown at plan time and differs from the environment's; an unknown name
+// replaces the environment instead (see ModifyPlan).
 func (r resourceByocEnvironment) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, state ByocEnvironment
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
