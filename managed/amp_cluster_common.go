@@ -27,6 +27,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 const (
@@ -52,11 +53,21 @@ var (
 )
 
 var ampEngines = []string{"postgres", "aidb", "oracle", "sqlserver", "documentdb"}
-var ampConnectivityModes = []string{"cluster_ip", "ingress_internal", "ingress_external", "nlb_internal", "nlb_external"}
+
+// ampConnectivityClusterIP exposes an endpoint only inside its Kubernetes cluster.
+const ampConnectivityClusterIP = "cluster_ip"
+
+var ampConnectivityModes = []string{ampConnectivityClusterIP, "ingress_internal", "ingress_external", "nlb_internal", "nlb_external"}
 
 const ampSettingsManaged = "Leave it unset to leave the settings as they are, such as those a fork inherits from its parent; " +
 	"set it to {} to clear them. Removing a key resets the setting: an endpoint setting falls back to its branch's value, " +
 	"and a branch setting to the PostgreSQL default."
+
+// How the descriptions of a cluster's and a branch's attributes say that they cannot be changed.
+const (
+	ampClusterFixed = "It cannot be changed once the cluster is created: destroy the cluster and create it again to change it."
+	ampBranchFixed  = "It cannot be changed once the branch is created: destroy the branch and create it again to change it."
+)
 
 func ampNameAttribute(description string) schema.StringAttribute {
 	return schema.StringAttribute{
@@ -235,15 +246,15 @@ func ampClusterAttributes() map[string]schema.Attribute {
 			Computed:      true,
 			PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 		},
-		"cluster_name": ampNameAttribute("The name of the cluster. Must be unique within its storage pool. Changing it forces a new cluster."),
+		"cluster_name": ampNameAttribute("The name of the cluster. Must be unique within its storage pool. " + ampClusterFixed),
 		"pg_version": schema.Int64Attribute{
-			Description:   "The PostgreSQL major version. Defaults to the service's default. Changing it forces a new cluster.",
+			Description:   "The PostgreSQL major version. Defaults to the service's default. " + ampClusterFixed,
 			Optional:      true,
 			Computed:      true,
 			PlanModifiers: []planmodifier.Int64{int64planmodifier.UseNonNullStateForUnknown(), int64planmodifier.RequiresReplaceIfConfigured()},
 		},
 		"engine": schema.StringAttribute{
-			Description:   "The database engine: " + strings.Join(ampEngines, ", ") + ". Defaults to postgres. Changing it forces a new cluster.",
+			Description:   "The database engine: " + strings.Join(ampEngines, ", ") + ". Defaults to postgres. " + ampClusterFixed,
 			Optional:      true,
 			Computed:      true,
 			Validators:    []validator.String{stringvalidator.OneOf(ampEngines...)},
@@ -497,6 +508,9 @@ type ampEndpointPlanCheck struct {
 	// The branch the endpoint serves; main when it is not known yet.
 	Branch         string
 	SuspendTimeout types.Int64
+	// Unknown for a new endpoint that leaves the mode to the service.
+	ConnectivityMode types.String
+	AllowedCidrs     types.Set
 }
 
 // check returns the errors in an endpoint's planned configuration, so they show at plan time
@@ -506,6 +520,12 @@ func (c ampEndpointPlanCheck) check() diag.Diagnostics {
 	if known(c.SuspendTimeout.IsNull(), c.SuspendTimeout.IsUnknown()) {
 		diags.AddAttributeError(path.Root("suspend_timeout_seconds"), "Not supported yet",
 			"Endpoints cannot suspend when idle yet. Remove suspend_timeout_seconds.")
+	}
+	// AMP refuses the two together, but only after the endpoint is declared.
+	if c.ConnectivityMode.ValueString() == ampConnectivityClusterIP && !c.AllowedCidrs.IsUnknown() && len(c.AllowedCidrs.Elements()) > 0 {
+		diags.AddAttributeError(path.Root("allowed_cidrs"), "Not allowed with cluster_ip",
+			fmt.Sprintf("allowed_cidrs does not apply to connectivity_mode %s: such an endpoint is reachable only from inside its Kubernetes cluster. "+
+				"Remove allowed_cidrs, or use another connectivity_mode.", ampConnectivityClusterIP))
 	}
 	password := types.StringNull()
 	if c.Credentials != nil {
@@ -570,6 +590,12 @@ func ampPlanCheckFrom(ctx context.Context, req resource.ModifyPlanRequest, role 
 	if diags := req.Plan.GetAttribute(ctx, path.Root("suspend_timeout_seconds"), &c.SuspendTimeout); diags.HasError() {
 		return c, false
 	}
+	if diags := req.Plan.GetAttribute(ctx, path.Root("connectivity_mode"), &c.ConnectivityMode); diags.HasError() {
+		return c, false
+	}
+	if diags := req.Plan.GetAttribute(ctx, path.Root("allowed_cidrs"), &c.AllowedCidrs); diags.HasError() {
+		return c, false
+	}
 	if c.Exists {
 		if diags := req.State.GetAttribute(ctx, path.Root("credentials"), &c.PriorCredentials); diags.HasError() {
 			return c, false
@@ -610,8 +636,48 @@ func setContains(s types.Set, v attr.Value) bool {
 }
 
 // modifyAmpClusterPlan runs the plan-time checks of a cluster resource.
-func modifyAmpClusterPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+// placement names the attributes that say where this kind of cluster is created.
+func modifyAmpClusterPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, placement ...string) {
+	resp.Diagnostics.Append(ampRefuseReplacement(req, "cluster", "its branches and endpoints", append(ampClusterFixedAttributes(), placement...))...)
 	resp.Diagnostics.Append(checkExtensionsKept(ctx, req, "branch_extensions")...)
+}
+
+// ampClusterFixedAttributes are the attributes of a cluster that cannot be changed in place, apart
+// from where it is created, which differs between shared and BYOC clusters.
+func ampClusterFixedAttributes() []string {
+	return []string{"cluster_name", "pg_version", "engine"}
+}
+
+// ampBranchFixedAttributes are the attributes of a branch that cannot be changed in place.
+var ampBranchFixedAttributes = []string{"environment_id", "storage_pool", "cluster_name", "cluster_id", "branch_name", "parent_branch", "fork_point_lsn"}
+
+// ampRefuseReplacement returns an error for each of the attributes the plan changes on an existing
+// cluster or branch. AMP cannot change them in place, so Terraform would replace the resource,
+// and AMP deletes everything under a cluster or branch with it: one edited line would take the
+// branches and endpoints along, and only those planned for replacement themselves come back. So
+// the edit is refused, and replacing is left to an explicit destroy and create.
+//
+// A value that is not known yet is let through: it is the ID or name of a parent that is being
+// replaced, as with terraform apply -replace, and the resource must follow it.
+func ampRefuseReplacement(req resource.ModifyPlanRequest, what, dependents string, attributes []string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return diags
+	}
+	var planned, prior map[string]tftypes.Value
+	if req.Plan.Raw.As(&planned) != nil || req.State.Raw.As(&prior) != nil {
+		return diags
+	}
+	for _, name := range attributes {
+		value, ok := planned[name]
+		if !ok || !value.IsFullyKnown() || value.Equal(prior[name]) {
+			continue
+		}
+		diags.AddAttributeError(path.Root(name), "Cannot be changed",
+			fmt.Sprintf("%s of an existing %s cannot be changed. It would mean a new %s, and %s are deleted with the old one. "+
+				"To change it, destroy the %s and create it again.", name, what, what, dependents, what))
+	}
+	return diags
 }
 
 // ampEndpointStatus is what the provider reads back for an endpoint: its configuration from the

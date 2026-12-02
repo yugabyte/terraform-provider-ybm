@@ -54,6 +54,8 @@ type fakeYcp struct {
 	// noVersions makes the fake a YCP without optimistic concurrency: reads carry no version and a
 	// write that sends expected_version is refused as an unknown field.
 	noVersions bool
+	// noSharedClusters makes the account one for BYOC clusters, which is refused the shared routes.
+	noSharedClusters bool
 }
 
 type fakeByocEnv struct {
@@ -272,6 +274,8 @@ func (f *fakeYcp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := strings.TrimPrefix(r.URL.Path, prefix)
 
 	switch {
+	case route == "/clusters" && f.noSharedClusters:
+		f.fail(w, &ycpError{StatusCode: http.StatusForbidden, Message: "Operation is not available for this account"})
 	case route == "/clusters":
 		f.serveManaged(w, r, body)
 	case route == "/environments" && r.Method == http.MethodPost:

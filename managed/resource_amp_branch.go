@@ -7,7 +7,9 @@ package managed
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 
@@ -26,8 +28,9 @@ import (
 
 var ampLsnPattern = regexp.MustCompile(`^[0-9A-Fa-f]+/[0-9A-Fa-f]+$`)
 
-// ampParentAttributes are the attributes that place a branch or endpoint in its cluster.
-func ampParentAttributes() map[string]schema.Attribute {
+// ampParentAttributes are the attributes that place a branch or endpoint in its cluster. onChange
+// is what their descriptions say a change to them does.
+func ampParentAttributes(onChange string) map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"account_id": schema.StringAttribute{
 			Description:   "The ID of the account the cluster belongs to.",
@@ -35,15 +38,15 @@ func ampParentAttributes() map[string]schema.Attribute {
 			PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 		},
 		"environment_id": schema.StringAttribute{
-			Description:   "The ID of the BYOC environment the cluster is in. Leave it unset for a shared cluster (ybm_amp_cluster). Changing it forces a replacement.",
+			Description:   "The ID of the BYOC environment the cluster is in. Leave it unset for a shared cluster (ybm_amp_cluster). " + onChange,
 			Optional:      true,
 			PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 		},
-		"storage_pool": ampStoragePoolAttribute("The storage pool of the BYOC cluster. Required with environment_id, and not allowed without it. Changing it forces a replacement.", false),
-		"cluster_name": ampNameAttribute("The name of the cluster. Changing it forces a replacement."),
+		"storage_pool": ampStoragePoolAttribute("The storage pool of the BYOC cluster. Required with environment_id, and not allowed without it. "+onChange, false),
+		"cluster_name": ampNameAttribute("The name of the cluster. " + onChange),
 		"cluster_id": schema.StringAttribute{
 			Description: "The ID of the cluster. Set it to the cluster resource's cluster_id so that replacing the cluster, which deletes its " +
-				"branches and endpoints, replaces this resource too. Read from the cluster when unset. Changing it forces a replacement.",
+				"branches and endpoints, replaces this resource too. Read from the cluster when unset. " + onChange,
 			Optional:      true,
 			Computed:      true,
 			PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown(), stringplanmodifier.RequiresReplaceIfConfigured()},
@@ -113,6 +116,13 @@ func ampChildScope(ctx context.Context, p provider, environmentId types.String, 
 		}
 	}
 	region, err := scope.clusterRegion(ctx, clusterName)
+	// Without an environment_id the cluster is looked for among the account's shared clusters, which
+	// an account for BYOC clusters is refused. The refusal says nothing of what was left out.
+	var apiErr *ycpError
+	if !scope.isByoc() && errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+		err = fmt.Errorf("this account has no shared clusters (%v). For a cluster in a BYOC environment, as one created with "+
+			"ybm_amp_byoc_cluster, set environment_id and storage_pool to the cluster's", err)
+	}
 	return scope, region, err
 }
 
@@ -124,20 +134,20 @@ func optionalString(v types.String) types.String {
 }
 
 func (r *resourceAmpBranch) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
-	attributes := ampParentAttributes()
+	attributes := ampParentAttributes(ampBranchFixed)
 	branchName := ampNameAttribute("The name of the branch. The default branch, main, is created with the cluster and cannot be managed here; " +
-		"set its settings with the cluster's branch_pg_settings and branch_extensions. Changing it forces a new branch.")
+		"set its settings with the cluster's branch_pg_settings and branch_extensions. " + ampBranchFixed)
 	branchName.Validators = append(branchName.Validators, stringvalidator.NoneOf(ampDefaultBranch))
 	attributes["branch_name"] = branchName
 	attributes["parent_branch"] = schema.StringAttribute{
-		Description:   "The name of the branch to fork from. Defaults to main. Changing it forces a new branch.",
+		Description:   "The name of the branch to fork from. Defaults to main. " + ampBranchFixed,
 		Optional:      true,
 		Computed:      true,
 		Validators:    []validator.String{stringvalidator.RegexMatches(ampNamePattern, ampNameRule)},
 		PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown(), stringplanmodifier.RequiresReplaceIfConfigured()},
 	}
 	attributes["fork_point_lsn"] = schema.StringAttribute{
-		Description:   "The LSN of the parent branch to fork at, such as 0/16B3748. Defaults to the parent's latest. Changing it forces a new branch.",
+		Description:   "The LSN of the parent branch to fork at, such as 0/16B3748. Defaults to the parent's latest. " + ampBranchFixed,
 		Optional:      true,
 		Validators:    []validator.String{stringvalidator.RegexMatches(ampLsnPattern, "must be an LSN of the form X/X")},
 		PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
@@ -190,6 +200,7 @@ func (r resourceAmpBranch) ModifyPlan(ctx context.Context, req resource.ModifyPl
 		return
 	}
 	resp.Diagnostics.Append(checkAmpParentPlan(ctx, req.Plan)...)
+	resp.Diagnostics.Append(ampRefuseReplacement(req, "branch", "its endpoints and the branches forked from it", ampBranchFixedAttributes)...)
 	var ttl types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("ttl"), &ttl)...)
 	if known(ttl.IsNull(), ttl.IsUnknown()) {

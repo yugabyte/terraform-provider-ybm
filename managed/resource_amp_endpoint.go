@@ -24,7 +24,7 @@ import (
 
 func (r *resourceAmpEndpoint) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	attributes := ampEndpointAttributes()
-	for k, v := range ampParentAttributes() {
+	for k, v := range ampParentAttributes("Changing it forces a new endpoint.") {
 		attributes[k] = v
 	}
 	attributes["credentials"] = ampCredentialsAttribute(

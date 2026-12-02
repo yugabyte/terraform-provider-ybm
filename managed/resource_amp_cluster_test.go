@@ -251,24 +251,58 @@ func TestReadAmpCluster(t *testing.T) {
 	}
 }
 
-// The plan-time password check of a replaced endpoint goes by ampEndpointReplaceAttributes, so it
-// must name every attribute whose change replaces an endpoint, and no other.
-func TestAmpEndpointReplaceAttributesMatchTheSchema(t *testing.T) {
+// replacingAttributes returns the attributes of a resource whose change Terraform turns into a
+// replacement of it.
+func replacingAttributes(r resource.Resource) map[string]bool {
+	ctx := context.Background()
 	var resp resource.SchemaResponse
-	(&resourceAmpEndpoint{}).Schema(context.Background(), resource.SchemaRequest{}, &resp)
-	listed := map[string]bool{}
-	for _, name := range ampEndpointReplaceAttributes {
-		listed[name] = true
-	}
+	r.Schema(ctx, resource.SchemaRequest{}, &resp)
+	replacing := map[string]bool{}
 	for name, a := range resp.Schema.Attributes {
-		replaces := false
-		if s, ok := a.(schema.StringAttribute); ok {
-			for _, m := range s.PlanModifiers {
-				replaces = replaces || strings.Contains(m.Description(context.Background()), "destroy and recreate")
+		var descriptions []string
+		switch a := a.(type) {
+		case schema.StringAttribute:
+			for _, m := range a.PlanModifiers {
+				descriptions = append(descriptions, m.Description(ctx))
+			}
+		case schema.Int64Attribute:
+			for _, m := range a.PlanModifiers {
+				descriptions = append(descriptions, m.Description(ctx))
+			}
+		case schema.SetAttribute:
+			for _, m := range a.PlanModifiers {
+				descriptions = append(descriptions, m.Description(ctx))
 			}
 		}
-		if replaces != listed[name] {
-			t.Errorf("%s: replaces the endpoint = %v, in ampEndpointReplaceAttributes = %v", name, replaces, listed[name])
+		for _, d := range descriptions {
+			if strings.Contains(d, "destroy and recreate") {
+				replacing[name] = true
+			}
+		}
+	}
+	return replacing
+}
+
+// The provider keeps its own lists of the attributes whose change replaces a resource: to refuse
+// such an edit of a cluster or a branch, and to check the password of an endpoint that is
+// replaced. Each must name every such attribute of its resource, and no other.
+func TestAmpReplacingAttributesMatchTheSchemas(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		resource resource.Resource
+		listed   []string
+	}{
+		{"ybm_amp_cluster", &resourceAmpCluster{}, append(ampClusterFixedAttributes(), "region")},
+		{"ybm_amp_byoc_cluster", &resourceByocCluster{}, append(ampClusterFixedAttributes(), "environment_id", "storage_pool")},
+		{"ybm_amp_branch", &resourceAmpBranch{}, ampBranchFixedAttributes},
+		{"ybm_amp_endpoint", &resourceAmpEndpoint{}, ampEndpointReplaceAttributes},
+	} {
+		listed := map[string]bool{}
+		for _, name := range tc.listed {
+			listed[name] = true
+		}
+		if replacing := replacingAttributes(tc.resource); !reflect.DeepEqual(replacing, listed) {
+			t.Errorf("%s: a change replaces it for %v, the provider lists %v", tc.name, replacing, listed)
 		}
 	}
 }
