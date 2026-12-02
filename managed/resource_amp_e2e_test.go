@@ -804,18 +804,20 @@ func TestAmpClusterExtensionsAreTheMainBranchs(t *testing.T) {
 		requirePlanNoop(t, h, name, h.read(name, cluster), config)
 
 		// An imported cluster has no extensions in its state, so the plan cannot tell that a set
-		// leaves one out. The apply refuses it before anything is written: AMP cannot remove an
-		// extension, and cannot converge a branch that declares fewer than it has.
+		// leaves one out. The main branch is declared with those it has as well, which AMP needs,
+		// and the state keeps only those configured.
 		identity := withAttrs(config, map[string]interface{}{"branch_extensions": nil})
 		imported := h.read(name, tfObject(t, h.resourceType(name), identity))
 		for _, fewer := range [][]string{{}, {"postgis"}} {
-			_, diags := h.apply(name, imported, withAttrs(config, map[string]interface{}{"branch_extensions": fewer}))
-			if !strings.Contains(diagText(diags), "the main branch has extensions vector, which cannot be removed") {
-				t.Errorf("%s: an imported cluster declared with %v: %s", name, fewer, diagText(diags))
+			withFewer := withAttrs(config, map[string]interface{}{"branch_extensions": fewer})
+			state := mustApply(t, h, name, imported, withFewer)
+			if _, mainSpec := specs(); !strings.Contains(fmt.Sprint(mainSpec["extensions"]), "vector") {
+				t.Errorf("%s: an imported cluster declared with %v: main branch spec %v", name, fewer, mainSpec)
 			}
-			if _, mainSpec := specs(); mainSpec["extensions"] != nil {
-				t.Errorf("%s: a refused set was declared: %v", name, mainSpec)
+			if got := attrStrings(t, state, "branch_extensions"); fmt.Sprint(got) != fmt.Sprint(fewer) {
+				t.Errorf("%s: branch_extensions = %v, want %v", name, got, fewer)
 			}
+			requirePlanNoop(t, h, name, h.read(name, state), withFewer)
 		}
 
 		added := withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector", "postgis"}})
@@ -1063,6 +1065,152 @@ func TestAmpBranchWaitsForItsParentsWriter(t *testing.T) {
 	if declared("hotfix") {
 		t.Error("a branch was declared though its parent's read_write endpoint failed")
 	}
+}
+
+// AMP adds extensions to a branch on its own: a cluster's engine brings its own to main, and a fork
+// starts with its parent's. AMP cannot remove one, and does not converge a branch that declares
+// fewer than it has, so the provider declares those with the ones configured. The state keeps
+// only those configured, so the ones AMP added are no change to plan.
+func TestAmpExtensionsAMPAddedAreKept(t *testing.T) {
+	h := newTfHarness(t)
+	h.fake.addByocEnv("acme", "READY")
+	h.fake.addByocPool("acme", "payments")
+	extensionsOf := func(spec map[string]interface{}) string {
+		var names []string
+		for _, e := range spec["extensions"].([]interface{}) {
+			names = append(names, e.(string))
+		}
+		return fmt.Sprint(sorted(names))
+	}
+
+	// An engine's extensions, with ones configured on top, for a shared and a BYOC cluster.
+	for name, config := range map[string]map[string]interface{}{
+		"ybm_amp_cluster":      {"cluster_name": "ai", "region": "us-east-1", "engine": "aidb", "branch_extensions": []string{"pgaudit"}},
+		"ybm_amp_byoc_cluster": {"environment_id": "acme", "storage_pool": "payments", "cluster_name": "ai", "engine": "aidb", "branch_extensions": []string{"pgaudit"}},
+	} {
+		mainSpec := func() map[string]interface{} {
+			if name == "ybm_amp_byoc_cluster" {
+				spec, _ := byocSpec(t, h, "acme", ampKindBranch, "payments/ai/main")
+				return spec
+			}
+			return managedSpec(t, h, "us-east-1", ampKindBranch, testAccountID+"/ai/main")
+		}
+		cluster := mustApply(t, h, name, tftypes.Value{}, config)
+		if got := fmt.Sprint(attrStrings(t, cluster, "branch_extensions")); got != "[pgaudit]" {
+			t.Errorf("%s: branch_extensions = %s", name, got)
+		}
+		requirePlanNoop(t, h, name, h.read(name, cluster), config)
+
+		added := withAttrs(config, map[string]interface{}{"branch_extensions": []string{"pgaudit", "postgis"}})
+		cluster = mustApply(t, h, name, cluster, added)
+		if got := extensionsOf(mainSpec()); got != "[age pg_cron pgaudit pgvector postgis]" {
+			t.Errorf("%s: main branch declares %s", name, got)
+		}
+		if got := sorted(attrStrings(t, cluster, "branch_extensions")); fmt.Sprint(got) != "[pgaudit postgis]" {
+			t.Errorf("%s: branch_extensions = %v", name, got)
+		}
+		requirePlanNoop(t, h, name, h.read(name, cluster), added)
+		// A change of something else keeps them.
+		resized := withAttrs(added, map[string]interface{}{"branch_pg_settings": map[string]string{"work_mem": "64MB"}})
+		cluster = mustApply(t, h, name, cluster, resized)
+		requirePlanNoop(t, h, name, h.read(name, cluster), resized)
+
+		// A name AMP refuses fails the apply. Once the configuration drops it, it is not declared
+		// again, and the cluster converges.
+		misspelt := withAttrs(resized, map[string]interface{}{"branch_extensions": []string{"pgaudit", "postgis", "missing_pgtrgm"}})
+		failed, diags := h.apply(name, cluster, misspelt)
+		if !strings.Contains(diagText(diags), "missing_pgtrgm are not in the catalog") {
+			t.Errorf("%s: an extension AMP refuses: %s", name, diagText(diags))
+		}
+		cluster = mustApply(t, h, name, failed, resized)
+		if got := extensionsOf(mainSpec()); got != "[age pg_cron pgaudit pgvector postgis]" {
+			t.Errorf("%s: after the refused name is dropped, main branch declares %s", name, got)
+		}
+		requirePlanNoop(t, h, name, h.read(name, cluster), resized)
+
+		// A fork of main starts with all it has, the engine's included.
+		fork := map[string]interface{}{"cluster_name": "ai", "branch_name": "dev", "extensions": []string{"pg_trgm"}}
+		if name == "ybm_amp_byoc_cluster" {
+			fork = withAttrs(fork, map[string]interface{}{"environment_id": "acme", "storage_pool": "payments"})
+		}
+		// A fork waits for main's read_write endpoint, which gives the cluster its password.
+		writer := withAttrs(fork, map[string]interface{}{"endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#")})
+		delete(writer, "branch_name")
+		delete(writer, "extensions")
+		mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, writer)
+		branch := mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, fork)
+		var devSpec map[string]interface{}
+		if name == "ybm_amp_byoc_cluster" {
+			devSpec, _ = byocSpec(t, h, "acme", ampKindBranch, "payments/ai/dev")
+		} else {
+			devSpec = managedSpec(t, h, "us-east-1", ampKindBranch, testAccountID+"/ai/dev")
+		}
+		if got := extensionsOf(devSpec); got != "[age pg_cron pg_trgm pgaudit pgvector postgis]" {
+			t.Errorf("%s: a fork of main declares %s", name, got)
+		}
+		requirePlanNoop(t, h, "ybm_amp_branch", h.read("ybm_amp_branch", branch), fork)
+	}
+
+	// A fork's extensions from its parent, with ones configured on top.
+	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1", "branch_extensions": []string{"vector"}})
+	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
+		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+	})
+	branchSpec := func(branch string) map[string]interface{} {
+		return managedSpec(t, h, "us-east-1", ampKindBranch, testAccountID+"/orders/"+branch)
+	}
+	devConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "dev", "extensions": []string{"postgis"}}
+	dev := mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, devConfig)
+	if got := extensionsOf(branchSpec("dev")); got != "[postgis vector]" {
+		t.Errorf("dev declares %s", got)
+	}
+	if got := fmt.Sprint(attrStrings(t, dev, "extensions")); got != "[postgis]" {
+		t.Errorf("dev extensions = %s", got)
+	}
+	requirePlanNoop(t, h, "ybm_amp_branch", h.read("ybm_amp_branch", dev), devConfig)
+	devConfig["extensions"] = []string{"postgis", "pg_trgm"}
+	dev = mustApply(t, h, "ybm_amp_branch", dev, devConfig)
+	if got := extensionsOf(branchSpec("dev")); got != "[pg_trgm postgis vector]" {
+		t.Errorf("dev declares %s", got)
+	}
+	requirePlanNoop(t, h, "ybm_amp_branch", h.read("ybm_amp_branch", dev), devConfig)
+
+	// A fork of a fork, and a fork that configures none, which leaves its extensions alone.
+	featureConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "feature", "parent_branch": "dev", "fork_point_lsn": "0/16B3748", "extensions": []string{"age"}}
+	feature := mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, featureConfig)
+	if got := extensionsOf(branchSpec("feature")); got != "[age pg_trgm postgis vector]" {
+		t.Errorf("feature declares %s", got)
+	}
+	requirePlanNoop(t, h, "ybm_amp_branch", h.read("ybm_amp_branch", feature), featureConfig)
+	plainConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "plain"}
+	plain := mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, plainConfig)
+	if spec := branchSpec("plain"); spec["extensions"] != nil {
+		t.Errorf("a fork that configures no extensions declares %v", spec["extensions"])
+	}
+	requirePlanNoop(t, h, "ybm_amp_branch", h.read("ybm_amp_branch", plain), plainConfig)
+
+	// What the parent gets after the fork is not the fork's, so the fork is not declared with it.
+	devConfig["extensions"] = []string{"postgis", "pg_trgm", "pg_cron"}
+	mustApply(t, h, "ybm_amp_branch", dev, devConfig)
+	featureConfig["extensions"] = []string{"age", "hstore"}
+	feature = mustApply(t, h, "ybm_amp_branch", feature, featureConfig)
+	if got := extensionsOf(branchSpec("feature")); got != "[age hstore pg_trgm postgis vector]" {
+		t.Errorf("after its parent got pg_cron, feature declares %s", got)
+	}
+	requirePlanNoop(t, h, "ybm_amp_branch", h.read("ybm_amp_branch", feature), featureConfig)
+
+	// A branch's name AMP refuses is not declared again once it is out of the configuration.
+	devConfig["extensions"] = []string{"postgis", "pg_trgm", "pg_cron", "missing_x"}
+	failed, diags := h.apply("ybm_amp_branch", dev, devConfig)
+	if !strings.Contains(diagText(diags), "missing_x are not in the catalog") {
+		t.Errorf("an extension AMP refuses: %s", diagText(diags))
+	}
+	devConfig["extensions"] = []string{"postgis", "pg_trgm", "pg_cron"}
+	dev = mustApply(t, h, "ybm_amp_branch", failed, devConfig)
+	if got := extensionsOf(branchSpec("dev")); got != "[pg_cron pg_trgm postgis vector]" {
+		t.Errorf("after the refused name is dropped, dev declares %s", got)
+	}
+	requirePlanNoop(t, h, "ybm_amp_branch", h.read("ybm_amp_branch", dev), devConfig)
 }
 
 // The password belongs to the cluster: the read_write endpoint on main sets it, and a branch's

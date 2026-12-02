@@ -787,9 +787,7 @@ func readAmpCluster(desired []ampResource, observed []ampObserved, pool, cluster
 	}
 	s.Config.PgVersion = cs.PgVersion
 	s.Config.Engine = cs.Engine
-	// The main branch's extensions are those the cluster was created with, until more are added,
-	// from when on the main branch declares them all.
-	s.Config.BranchExtensions = cs.Extensions
+	s.Config.BranchExtensions = ampBranchExtensions(ampEnvironmentResources{Desired: desired, Observed: observed}, pool, cluster, ampDefaultBranch, true)
 	s.State = "creating"
 	if o, ok := findAmpObserved(observed, ampKindCluster, ampClusterName(pool, cluster)); ok {
 		s.ClusterID = o.Attrs["id"]
@@ -808,9 +806,6 @@ func readAmpCluster(desired []ampResource, observed []ampObserved, pool, cluster
 			return s, true, fmt.Errorf("unable to parse the spec of the main branch of cluster %s: %v", cluster, err)
 		}
 		s.Config.BranchPgSettings = bs.PgSettings
-		if len(bs.Extensions) > 0 {
-			s.Config.BranchExtensions = bs.Extensions
-		}
 	}
 	// Until the agent reports the main branch, it has no ID.
 	s.BranchState = "creating"
@@ -889,23 +884,13 @@ func updateAmpCluster(ctx context.Context, scope ampScope, region, clusterName s
 		}
 	}
 	spec := config.mainBranchSpec(true)
-	// AMP cannot remove an extension from a branch, and a branch that declares fewer than it has
-	// is one AMP cannot converge. The plan-time check goes by the state, which records none for
-	// a cluster that was imported, so the set is checked here against what the main branch has,
-	// before anything is written.
 	if spec.Extensions != nil {
-		declared := map[string]bool{}
-		for _, name := range spec.Extensions {
-			declared[name] = true
+		snap, err := scope.snapshot(ctx)
+		if err != nil {
+			return err
 		}
-		var leftOut []string
-		for _, name := range ampMainBranchExtensions(snap, scope.pool(), clusterName) {
-			if !declared[name] {
-				leftOut = append(leftOut, name)
-			}
-		}
-		if len(leftOut) > 0 {
-			return fmt.Errorf("the main branch has extensions %s, which cannot be removed; add them to branch_extensions", strings.Join(leftOut, ", "))
+		if env, ok := ampEnvDeclaring(snap, ampKindCluster, ampClusterName(scope.pool(), clusterName)); ok {
+			spec.Extensions = ampWithExtensions(spec.Extensions, ampBranchExtensions(env, scope.pool(), clusterName, ampDefaultBranch, false))
 		}
 	}
 	if spec.PgSettings == nil && spec.Extensions == nil {
@@ -914,26 +899,40 @@ func updateAmpCluster(ctx context.Context, scope ampScope, region, clusterName s
 	return scope.apply(ctx, region, ampIntentUpdate, []ampPatchItem{{Kind: ampKindBranch, Name: mainPath, Spec: spec}})
 }
 
-// ampMainBranchExtensions returns the extensions a cluster's main branch has, sorted: those the
-// cluster was created with or that were declared on the branch since, and those the agent
-// reports for it.
-func ampMainBranchExtensions(snap []ampEnvironmentResources, pool, cluster string) []string {
-	env, ok := ampEnvDeclaring(snap, ampKindCluster, ampClusterName(pool, cluster))
-	if !ok {
-		return nil
-	}
+// ampBranchExtensions returns the extensions a branch has, sorted: those the agent reports for it,
+// which include those AMP added on its own (a cluster's engine brings its own to main, and a fork
+// starts with its parent's), and for main those its cluster was created with. With declared, also
+// those declared on the branch, which AMP may not have added yet.
+//
+// What to declare is built without declared: a name declared before that AMP refused, such as a
+// misspelt one, would otherwise be declared again on every write, and the branch would never
+// converge, even after the configuration is corrected.
+func ampBranchExtensions(env ampEnvironmentResources, pool, cluster, branch string, declared bool) []string {
 	has := map[string]bool{}
-	if status, _, err := readAmpCluster(env.Desired, env.Observed, pool, cluster); err == nil {
-		for _, name := range status.Config.BranchExtensions {
-			has[name] = true
-		}
-	}
-	if o, ok := findAmpObserved(env.Observed, ampKindBranch, ampBranchName(pool, cluster, ampDefaultBranch)); ok {
-		for _, name := range strings.Split(o.Attrs["extensions"], ",") {
+	add := func(names []string) {
+		for _, name := range names {
 			if name = strings.TrimSpace(name); name != "" {
 				has[name] = true
 			}
 		}
+	}
+	branchPath := ampBranchName(pool, cluster, branch)
+	if branch == ampDefaultBranch {
+		if r, ok := findAmpDesired(env.Desired, ampKindCluster, ampClusterName(pool, cluster)); ok && len(r.Spec) > 0 {
+			var cs ampClusterSpec
+			if json.Unmarshal(r.Spec, &cs) == nil {
+				add(cs.Extensions)
+			}
+		}
+	}
+	if r, ok := findAmpDesired(env.Desired, ampKindBranch, branchPath); declared && ok && len(r.Spec) > 0 {
+		var bs ampBranchSpec
+		if json.Unmarshal(r.Spec, &bs) == nil {
+			add(bs.Extensions)
+		}
+	}
+	if o, ok := findAmpObserved(env.Observed, ampKindBranch, branchPath); ok {
+		add(strings.Split(o.Attrs["extensions"], ","))
 	}
 	names := make([]string, 0, len(has))
 	for name := range has {
@@ -941,6 +940,42 @@ func ampMainBranchExtensions(snap []ampEnvironmentResources, pool, cluster strin
 	}
 	sort.Strings(names)
 	return names
+}
+
+// ampWithExtensions returns what to declare on a branch to add extensions to it: those it has as
+// well. AMP cannot remove an extension, and does not converge a branch that declares fewer than
+// it has, which would be the case for those it added on its own.
+func ampWithExtensions(added, has []string) []string {
+	out := append([]string{}, has...)
+	seen := map[string]bool{}
+	for _, name := range has {
+		seen[name] = true
+	}
+	for _, name := range added {
+		if !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ampKeptExtensions returns, of the extensions configured before, those the branch has. Terraform
+// manages only those: the ones AMP added on its own are not in the configuration, and leaving
+// them out of the state keeps them out of the plan.
+func ampKeptExtensions(has []string, configured []types.String) []string {
+	present := map[string]bool{}
+	for _, name := range has {
+		present[name] = true
+	}
+	var kept []string
+	for _, v := range configured {
+		if present[v.ValueString()] {
+			kept = append(kept, v.ValueString())
+		}
+	}
+	return kept
 }
 
 // deleteAmpCluster deletes a cluster with its branches and endpoints. Unless forced, it refuses

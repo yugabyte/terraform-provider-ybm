@@ -10,6 +10,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -59,6 +60,8 @@ type fakeYcp struct {
 	// observedHook, when set, changes what a read reports, with the lock held: a test makes a
 	// resource report what AMP would, such as an error that is retried.
 	observedHook func(observed []ampObserved)
+	// forked holds, for each fork, the extensions it copied from its parent when it was forked.
+	forked map[string]map[string]bool
 }
 
 type fakeByocEnv struct {
@@ -183,6 +186,123 @@ func fakeObserved(desired []ampResource) []ampObserved {
 	return observed
 }
 
+// fakeEngineExtensions are the extensions an engine brings, as AMP's catalog resolves it.
+var fakeEngineExtensions = map[string][]string{"aidb": {"age", "pg_cron", "pgvector"}}
+
+// fakeUnknownExtension reports whether AMP's catalog lacks an extension. Tests name such an
+// extension with this prefix.
+func fakeUnknownExtension(name string) bool {
+	return strings.HasPrefix(name, "missing_")
+}
+
+// branchExtensions reports each branch's extensions as AMP has them: main has those its cluster
+// was created with and those its engine brings, a fork has its parent's as they were when it was
+// forked, and each has those declared on it that the catalog has. As AMP, a branch that declares
+// an extension the catalog lacks, or does not declare all of those it has, is drift.
+func (f *fakeYcp) branchExtensions(scope string, desired []ampResource, observed []ampObserved) {
+	specs := map[string]ampBranchSpec{}
+	for _, r := range desired {
+		if r.Kind == ampKindBranch {
+			var spec ampBranchSpec
+			_ = json.Unmarshal(r.Spec, &spec)
+			specs[r.Name] = spec
+		}
+	}
+	byID := map[string]string{}
+	present := map[string]bool{}
+	for _, o := range observed {
+		if o.Kind == ampKindBranch {
+			name := strings.TrimPrefix(o.ID, ampKindBranch+"/")
+			byID[o.Attrs["id"]] = name
+			present[scope+"|"+name] = true
+		}
+	}
+	if f.forked == nil {
+		f.forked = map[string]map[string]bool{}
+	}
+	for key := range f.forked {
+		if strings.HasPrefix(key, scope+"|") && !present[key] {
+			delete(f.forked, key)
+		}
+	}
+	var applied func(branch string) map[string]bool
+	// given returns the extensions AMP gave the branch, apart from those declared on it.
+	given := func(branch string) map[string]bool {
+		got := map[string]bool{}
+		cluster, name, _ := cutLast(branch)
+		if name == ampDefaultBranch {
+			if r, ok := findAmpDesired(desired, ampKindCluster, cluster); ok {
+				var cs ampClusterSpec
+				_ = json.Unmarshal(r.Spec, &cs)
+				for _, e := range append(append([]string{}, cs.Extensions...), fakeEngineExtensions[cs.Engine]...) {
+					got[e] = true
+				}
+			}
+			return got
+		}
+		// A fork copies its parent's when it is forked, the first time it is seen.
+		if copied, ok := f.forked[scope+"|"+branch]; ok {
+			return copied
+		}
+		parent := cluster + "/" + ampDefaultBranch
+		if id := specs[branch].ParentBranchID; id != "" {
+			parent = byID[id]
+		}
+		for e := range applied(parent) {
+			got[e] = true
+		}
+		f.forked[scope+"|"+branch] = got
+		return got
+	}
+	applied = func(branch string) map[string]bool {
+		has := map[string]bool{}
+		for e := range given(branch) {
+			has[e] = true
+		}
+		for _, e := range specs[branch].Extensions {
+			if !fakeUnknownExtension(e) {
+				has[e] = true
+			}
+		}
+		return has
+	}
+	for i, o := range observed {
+		if o.Kind != ampKindBranch {
+			continue
+		}
+		branch := strings.TrimPrefix(o.ID, ampKindBranch+"/")
+		has := applied(branch)
+		declared := map[string]bool{}
+		var unknown []string
+		for _, e := range specs[branch].Extensions {
+			declared[e] = true
+			if fakeUnknownExtension(e) {
+				unknown = append(unknown, e)
+			}
+		}
+		var names, missing []string
+		for e := range has {
+			names = append(names, e)
+			if len(declared) > 0 && !declared[e] {
+				missing = append(missing, e)
+			}
+		}
+		sort.Strings(names)
+		sort.Strings(missing)
+		if len(names) > 0 {
+			observed[i].Attrs["extensions"] = strings.Join(names, ",")
+		}
+		switch {
+		case len(unknown) > 0:
+			observed[i].State = "drift"
+			observed[i].Error = fmt.Sprintf("update branch %q: extensions %s are not in the catalog", branch, strings.Join(unknown, ","))
+		case len(missing) > 0:
+			observed[i].State = "drift"
+			observed[i].Error = fmt.Sprintf("update branch %q: extensions %s are enabled and cannot be removed", branch, strings.Join(missing, ","))
+		}
+	}
+}
+
 // notePasswords records the clusters of a scope (a region or a BYOC environment) whose password a
 // read_write endpoint on main sets, and forgets the clusters that are gone.
 func (f *fakeYcp) notePasswords(scope string, desired []ampResource) {
@@ -219,6 +339,7 @@ func cutLast(name string) (parent, leaf string, ok bool) {
 // the cluster's is set, and a fork shares the cluster's.
 func (f *fakeYcp) observed(scope string, desired []ampResource) []ampObserved {
 	observed := fakeObserved(desired)
+	f.branchExtensions(scope, desired, observed)
 	for _, o := range observed {
 		if o.Kind != ampKindBranch || f.noPasswordRequired {
 			continue

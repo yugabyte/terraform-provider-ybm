@@ -316,7 +316,7 @@ func resourceByocClusterRead(ctx context.Context, scope ampScope, clusterName st
 		PgVersion:        tfInt64(status.Config.PgVersion),
 		Engine:           tfString(status.Config.Engine),
 		BranchPgSettings: mapToTf(derefMap(status.Config.BranchPgSettings), prior.BranchPgSettings),
-		BranchExtensions: stringsToTf(status.Config.BranchExtensions, prior.BranchExtensions),
+		BranchExtensions: stringsToTf(ampKeptExtensions(status.Config.BranchExtensions, prior.BranchExtensions), prior.BranchExtensions),
 		BranchID:         tfString(status.BranchID),
 		BranchState:      tfString(status.BranchState),
 		ForceDestroy:     prior.ForceDestroy,
