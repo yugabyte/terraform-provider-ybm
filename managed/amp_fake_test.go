@@ -62,6 +62,8 @@ type fakeYcp struct {
 	observedHook func(observed []ampObserved)
 	// forked holds, for each fork, the extensions it copied from its parent when it was forked.
 	forked map[string]map[string]bool
+	// added holds, for each branch, the extensions AMP added to it as declared.
+	added map[string]map[string]bool
 }
 
 type fakeByocEnv struct {
@@ -218,11 +220,16 @@ func (f *fakeYcp) branchExtensions(scope string, desired []ampResource, observed
 		}
 	}
 	if f.forked == nil {
-		f.forked = map[string]map[string]bool{}
+		f.forked, f.added = map[string]map[string]bool{}, map[string]map[string]bool{}
 	}
 	for key := range f.forked {
 		if strings.HasPrefix(key, scope+"|") && !present[key] {
 			delete(f.forked, key)
+		}
+	}
+	for key := range f.added {
+		if strings.HasPrefix(key, scope+"|") && !present[key] {
+			delete(f.added, key)
 		}
 	}
 	var applied func(branch string) map[string]bool
@@ -254,15 +261,28 @@ func (f *fakeYcp) branchExtensions(scope string, desired []ampResource, observed
 		f.forked[scope+"|"+branch] = got
 		return got
 	}
+	// applied returns the extensions the branch has. As AMP, a declaration that names one the
+	// catalog lacks is held back whole, and an extension once added stays.
 	applied = func(branch string) map[string]bool {
+		key := scope + "|" + branch
+		if f.added[key] == nil {
+			f.added[key] = map[string]bool{}
+		}
+		unknown := false
+		for _, e := range specs[branch].Extensions {
+			unknown = unknown || fakeUnknownExtension(e)
+		}
+		if !unknown {
+			for _, e := range specs[branch].Extensions {
+				f.added[key][e] = true
+			}
+		}
 		has := map[string]bool{}
 		for e := range given(branch) {
 			has[e] = true
 		}
-		for _, e := range specs[branch].Extensions {
-			if !fakeUnknownExtension(e) {
-				has[e] = true
-			}
+		for e := range f.added[key] {
+			has[e] = true
 		}
 		return has
 	}
@@ -747,6 +767,13 @@ func (h *tfHarness) apply(name string, prior tftypes.Value, config map[string]in
 		h.t.Fatal(err)
 	}
 	if hasErrors(resp.Diagnostics) {
+		// Terraform keeps the state an apply returns with its errors: the prior one for an update
+		// the provider did not record, and a created resource's, which it then marks tainted.
+		if resp.NewState != nil {
+			if state, err := resp.NewState.Unmarshal(typ); err == nil && !state.IsNull() {
+				return state, resp.Diagnostics
+			}
+		}
 		return prior, resp.Diagnostics
 	}
 	state, _ := resp.NewState.Unmarshal(typ)

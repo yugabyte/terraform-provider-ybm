@@ -204,6 +204,7 @@ func (r resourceAmpCluster) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 	if err := waitForAmp(ctx, scope, ampClusterTargets(scope.pool(), clusterName)); err != nil {
+		err = ampWithdrawRefused(ctx, scope, state.Region.ValueString(), clusterName, ampDefaultBranch, err)
 		resp.Diagnostics.AddError("Cluster "+clusterName+" did not converge", err.Error())
 		return
 	}

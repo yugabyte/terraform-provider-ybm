@@ -1117,16 +1117,17 @@ func TestAmpExtensionsAMPAddedAreKept(t *testing.T) {
 
 		// A name AMP refuses fails the apply. Once the configuration drops it, it is not declared
 		// again, and the cluster converges.
+		// The refused name is withdrawn, so the corrected configuration has nothing left to do.
 		misspelt := withAttrs(resized, map[string]interface{}{"branch_extensions": []string{"pgaudit", "postgis", "missing_pgtrgm"}})
 		failed, diags := h.apply(name, cluster, misspelt)
-		if !strings.Contains(diagText(diags), "missing_pgtrgm are not in the catalog") {
+		if !strings.Contains(diagText(diags), "missing_pgtrgm are not in the catalog") || !strings.Contains(diagText(diags), "are no longer declared") {
 			t.Errorf("%s: an extension AMP refuses: %s", name, diagText(diags))
 		}
-		cluster = mustApply(t, h, name, failed, resized)
 		if got := extensionsOf(mainSpec()); got != "[age pg_cron pgaudit pgvector postgis]" {
-			t.Errorf("%s: after the refused name is dropped, main branch declares %s", name, got)
+			t.Errorf("%s: after a refused name, main branch declares %s", name, got)
 		}
-		requirePlanNoop(t, h, name, h.read(name, cluster), resized)
+		cluster = h.read(name, failed)
+		requirePlanNoop(t, h, name, cluster, resized)
 
 		// A fork of main starts with all it has, the engine's included.
 		fork := map[string]interface{}{"cluster_name": "ai", "branch_name": "dev", "extensions": []string{"pg_trgm"}}
@@ -1191,7 +1192,7 @@ func TestAmpExtensionsAMPAddedAreKept(t *testing.T) {
 
 	// What the parent gets after the fork is not the fork's, so the fork is not declared with it.
 	devConfig["extensions"] = []string{"postgis", "pg_trgm", "pg_cron"}
-	mustApply(t, h, "ybm_amp_branch", dev, devConfig)
+	dev = mustApply(t, h, "ybm_amp_branch", dev, devConfig)
 	featureConfig["extensions"] = []string{"age", "hstore"}
 	feature = mustApply(t, h, "ybm_amp_branch", feature, featureConfig)
 	if got := extensionsOf(branchSpec("feature")); got != "[age hstore pg_trgm postgis vector]" {
@@ -1202,15 +1203,36 @@ func TestAmpExtensionsAMPAddedAreKept(t *testing.T) {
 	// A branch's name AMP refuses is not declared again once it is out of the configuration.
 	devConfig["extensions"] = []string{"postgis", "pg_trgm", "pg_cron", "missing_x"}
 	failed, diags := h.apply("ybm_amp_branch", dev, devConfig)
-	if !strings.Contains(diagText(diags), "missing_x are not in the catalog") {
+	if !strings.Contains(diagText(diags), "missing_x are not in the catalog") || !strings.Contains(diagText(diags), "are no longer declared") {
 		t.Errorf("an extension AMP refuses: %s", diagText(diags))
 	}
-	devConfig["extensions"] = []string{"postgis", "pg_trgm", "pg_cron"}
-	dev = mustApply(t, h, "ybm_amp_branch", failed, devConfig)
 	if got := extensionsOf(branchSpec("dev")); got != "[pg_cron pg_trgm postgis vector]" {
-		t.Errorf("after the refused name is dropped, dev declares %s", got)
+		t.Errorf("after a refused name, dev declares %s", got)
 	}
-	requirePlanNoop(t, h, "ybm_amp_branch", h.read("ybm_amp_branch", dev), devConfig)
+	devConfig["extensions"] = []string{"postgis", "pg_trgm", "pg_cron"}
+	dev = h.read("ybm_amp_branch", failed)
+	requirePlanNoop(t, h, "ybm_amp_branch", dev, devConfig)
+
+	// A branch created with a name AMP refuses is saved, which Terraform marks tainted, and the name
+	// is withdrawn and not in its state, before or after a refresh. So the name can be dropped from
+	// the configuration.
+	typoConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "typo", "extensions": []string{"postgis", "missing_y"}}
+	typo, diags := h.apply("ybm_amp_branch", tftypes.Value{}, typoConfig)
+	if !strings.Contains(diagText(diags), "missing_y are not in the catalog") || typo.IsNull() {
+		t.Fatalf("a branch created with an extension AMP refuses: state %v, %s", typo, diagText(diags))
+	}
+	for _, state := range []tftypes.Value{typo, h.read("ybm_amp_branch", typo)} {
+		if got := fmt.Sprint(attrStrings(t, state, "extensions")); strings.Contains(got, "missing_y") {
+			t.Errorf("a refused name is in the state: %s", got)
+		}
+	}
+	if got := extensionsOf(branchSpec("typo")); got != "[vector]" {
+		t.Errorf("after a refused name, typo declares %s", got)
+	}
+	typoConfig["extensions"] = []string{"postgis"}
+	if p := h.plan("ybm_amp_branch", h.read("ybm_amp_branch", typo), typoConfig); hasErrors(p.diags) {
+		t.Errorf("dropping a refused name: %s", diagText(p.diags))
+	}
 }
 
 // The password belongs to the cluster: the read_write endpoint on main sets it, and a branch's

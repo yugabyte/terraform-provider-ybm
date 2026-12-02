@@ -787,7 +787,8 @@ func readAmpCluster(desired []ampResource, observed []ampObserved, pool, cluster
 	}
 	s.Config.PgVersion = cs.PgVersion
 	s.Config.Engine = cs.Engine
-	s.Config.BranchExtensions = ampBranchExtensions(ampEnvironmentResources{Desired: desired, Observed: observed}, pool, cluster, ampDefaultBranch, true)
+	env := ampEnvironmentResources{Desired: desired, Observed: observed}
+	s.Config.BranchExtensions = ampBranchExtensions(env, pool, cluster, ampDefaultBranch, !ampBranchRefused(env, ampBranchName(pool, cluster, ampDefaultBranch)))
 	s.State = "creating"
 	if o, ok := findAmpObserved(observed, ampKindCluster, ampClusterName(pool, cluster)); ok {
 		s.ClusterID = o.Attrs["id"]
@@ -940,6 +941,45 @@ func ampBranchExtensions(env ampEnvironmentResources, pool, cluster, branch stri
 	}
 	sort.Strings(names)
 	return names
+}
+
+// ampBranchRefused reports whether AMP has stopped applying what the branch declares, such as an
+// extension its catalog lacks. What the branch declares then is not what it has: its extensions
+// are only those the agent reports.
+func ampBranchRefused(env ampEnvironmentResources, branchPath string) bool {
+	o, ok := findAmpObserved(env.Observed, ampKindBranch, branchPath)
+	return ok && ampTerminalStates[o.State]
+}
+
+// ampWithdrawRefused declares a branch's extensions back to those it has, when AMP refused the ones
+// last declared, such as a name its catalog lacks. A refused declaration would otherwise stay, and
+// the branch would stay refused once the configuration drops the name: the configuration then
+// matches the state, so Terraform plans nothing that would declare the branch again. It is called
+// when a write that declared extensions did not converge, and is best effort: its own failure is
+// added to the error already reported.
+func ampWithdrawRefused(ctx context.Context, scope ampScope, region, cluster, branch string, cause error) error {
+	pool := scope.pool()
+	branchPath := ampBranchName(pool, cluster, branch)
+	snap, err := scope.snapshot(ctx)
+	if err != nil {
+		return fmt.Errorf("%v; the extensions AMP refused could not be withdrawn: %v", cause, err)
+	}
+	env, ok := ampEnvDeclaring(snap, ampKindBranch, branchPath)
+	if !ok || !ampBranchRefused(env, branchPath) {
+		return cause
+	}
+	has := ampBranchExtensions(env, pool, cluster, branch, false)
+	if len(ampBranchExtensions(env, pool, cluster, branch, true)) == len(has) {
+		return cause
+	}
+	if has == nil {
+		has = []string{}
+	}
+	items := []ampPatchItem{{Kind: ampKindBranch, Name: branchPath, Spec: map[string][]string{"extensions": has}}}
+	if err := scope.apply(ctx, region, ampIntentUpdate, items); err != nil {
+		return fmt.Errorf("%v; the extensions AMP refused could not be withdrawn: %v", cause, err)
+	}
+	return fmt.Errorf("%v; the extensions it refused are no longer declared, so correcting the configuration and applying again adds the others", cause)
 }
 
 // ampWithExtensions returns what to declare on a branch to add extensions to it: those it has as

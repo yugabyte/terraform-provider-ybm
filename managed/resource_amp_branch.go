@@ -395,7 +395,7 @@ func (r resourceAmpBranch) Create(ctx context.Context, req resource.CreateReques
 				return fmt.Errorf("unable to add extensions: %v", err)
 			}
 			if err := waitForAmp(ctx, scope, targets); err != nil {
-				return fmt.Errorf("the extensions were not added: %v", err)
+				return ampWithdrawRefused(ctx, scope, region, clusterName, branchName, fmt.Errorf("the extensions were not added: %v", err))
 			}
 		}
 		return nil
@@ -443,10 +443,11 @@ func resourceAmpBranchRead(ctx context.Context, scope ampScope, clusterName, bra
 		BranchName:    types.StringValue(branchName),
 		ForkPointLsn:  tfString(spec.ForkPointLsn),
 		PgSettings:    mapToTf(derefMap(spec.PgSettings), prior.PgSettings),
-		Extensions:    stringsToTf(ampKeptExtensions(ampBranchExtensions(env, pool, clusterName, branchName, true), prior.Extensions), prior.Extensions),
-		Ttl:           types.StringNull(),
-		ForceDestroy:  prior.ForceDestroy,
-		State:         types.StringValue("creating"),
+		Extensions: stringsToTf(ampKeptExtensions(ampBranchExtensions(env, pool, clusterName, branchName, !ampBranchRefused(env, branchPath)),
+			prior.Extensions), prior.Extensions),
+		Ttl:          types.StringNull(),
+		ForceDestroy: prior.ForceDestroy,
+		State:        types.StringValue("creating"),
 	}
 	if o, ok := findAmpObserved(env.Observed, ampKindBranch, branchPath); ok {
 		branch.BranchID = tfString(o.Attrs["id"])
@@ -531,6 +532,7 @@ func (r resourceAmpBranch) Update(ctx context.Context, req resource.UpdateReques
 		}
 	}
 	if err := waitForAmp(ctx, scope, []ampTarget{{Kind: ampKindBranch, Name: branchPath}}); err != nil {
+		err = ampWithdrawRefused(ctx, scope, region, clusterName, branchName, err)
 		resp.Diagnostics.AddError("Branch "+branchName+" did not converge", err.Error())
 		return
 	}
