@@ -343,6 +343,11 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 		t.Errorf("a branch was created with another cluster's ID: %s", diagText(diags))
 	}
 
+	// A branch is forked from its parent's read_write endpoint, which on main also sets the
+	// cluster's password.
+	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
+		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+	})
 	branchConfig := map[string]interface{}{
 		"cluster_name": "orders",
 		"cluster_id":   clusterID,
@@ -389,10 +394,11 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 
 	// A fork resolves its parent's ID and reads it back from the spec. It never set pg_settings,
 	// so adding an extension must not send any, which would wipe those it inherited.
-	childConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "feature", "parent_branch": "dev"}
+	// dev has no read_write endpoint, so the fork point is given.
+	childConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "feature", "parent_branch": "dev", "fork_point_lsn": "0/16B3748"}
 	// Removing a fork point is a change of it too: the branch would be forked at the parent's latest.
-	pinned := mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, withAttrs(childConfig, map[string]interface{}{"branch_name": "pinned", "fork_point_lsn": "0/16B3748"}))
-	requirePlanError(t, h, "ybm_amp_branch", pinned, withAttrs(childConfig, map[string]interface{}{"branch_name": "pinned"}),
+	pinned := mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, withAttrs(childConfig, map[string]interface{}{"branch_name": "pinned"}))
+	requirePlanError(t, h, "ybm_amp_branch", pinned, withAttrs(childConfig, map[string]interface{}{"branch_name": "pinned", "fork_point_lsn": nil}),
 		"fork_point_lsn of an existing branch cannot be changed, from \"0/16B3748\" to unset")
 	if diags := h.destroy("ybm_amp_branch", pinned); hasErrors(diags) {
 		t.Fatal(diagText(diags))
@@ -656,6 +662,9 @@ func TestByocStoragePoolsAndClusters(t *testing.T) {
 	}
 
 	child := map[string]interface{}{"environment_id": "acme", "storage_pool": "payments", "cluster_name": "a"}
+	primary := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, withAttrs(child, map[string]interface{}{
+		"endpoint_name": "primary", "role": "read_write", "credentials": creds("S3cretPassw0rd"), "cpu": "4", "memory": "64Gi",
+	}))
 	branch := mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, withAttrs(child, map[string]interface{}{"branch_name": "dev", "extensions": []string{"vector"}}))
 	for attr, v := range map[string]interface{}{"environment_id": "other", "storage_pool": "billing"} {
 		requirePlanError(t, h, "ybm_amp_branch", branch, withAttrs(child, map[string]interface{}{"branch_name": "dev", "extensions": []string{"vector"}, attr: v}),
@@ -664,9 +673,6 @@ func TestByocStoragePoolsAndClusters(t *testing.T) {
 	if spec, _ := byocSpec(t, h, "acme", ampKindBranch, "payments/a/dev"); fmt.Sprint(spec["extensions"]) != "[vector]" {
 		t.Errorf("branch spec = %v", spec)
 	}
-	primary := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, withAttrs(child, map[string]interface{}{
-		"endpoint_name": "primary", "role": "read_write", "credentials": creds("S3cretPassw0rd"), "cpu": "4", "memory": "64Gi",
-	}))
 	if spec, _ := byocSpec(t, h, "acme", ampKindEndpoint, "payments/a/main/primary"); fmt.Sprint(spec["resources"]) != "map[cpu:4 memory:64Gi]" ||
 		spec["password"] != "S3cretPassw0rd" {
 		t.Errorf("endpoint spec = %v", spec)
@@ -871,6 +877,170 @@ func TestAmpChildOfAByocClusterNeedsItsEnvironment(t *testing.T) {
 				t.Errorf("%s without environment_id on a BYOC account: want %q in: %s", name, want, diagText(diags))
 			}
 		}
+	}
+}
+
+// A branch is forked from its parent's read_write endpoint, which on main also sets the cluster's
+// password. In one apply that endpoint is created next to the branch, so the branch waits for it,
+// and fails with what to create when none comes.
+func TestAmpBranchWaitsForItsParentsWriter(t *testing.T) {
+	h := newTfHarness(t)
+	pool := testAccountID
+	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1"})
+	declared := func(branch string) bool {
+		return managedDeclared(h, "us-east-1", ampKindBranch, pool+"/orders/"+branch)
+	}
+	setHook := func(hook func([]ampObserved)) {
+		h.fake.mu.Lock()
+		defer h.fake.mu.Unlock()
+		h.fake.observedHook = hook
+	}
+
+	// main has no read_write endpoint, so the cluster has no password, and a fork point does not help.
+	ampParentWriterGrace = 50 * time.Millisecond
+	dev := map[string]interface{}{"cluster_name": "orders", "branch_name": "dev"}
+	for _, config := range []map[string]interface{}{dev, withAttrs(dev, map[string]interface{}{"fork_point_lsn": "0/16B3748"})} {
+		_, diags := h.apply("ybm_amp_branch", tftypes.Value{}, config)
+		if !strings.Contains(diagText(diags), "branch main of cluster orders has no read_write endpoint, so the cluster has no password yet") {
+			t.Errorf("a branch of main without a read_write endpoint: %s", diagText(diags))
+		}
+		if declared("dev") {
+			t.Fatal("a branch was declared though main has no read_write endpoint")
+		}
+	}
+
+	// An agent that does not report whether main has a password: without a fork point the branch
+	// still needs main's read_write endpoint, for the fork point.
+	h.fake.mu.Lock()
+	h.fake.noPasswordRequired = true
+	h.fake.mu.Unlock()
+	if _, diags := h.apply("ybm_amp_branch", tftypes.Value{}, dev); !strings.Contains(diagText(diags), "which AMP reads the fork point from") {
+		t.Errorf("a branch of main without a read_write endpoint, on an agent that does not report passwords: %s", diagText(diags))
+	}
+	h.fake.mu.Lock()
+	h.fake.noPasswordRequired = false
+	h.fake.mu.Unlock()
+
+	// A parent that does not exist is reported at once, not after the wait.
+	ampParentWriterGrace = time.Minute
+	started := time.Now()
+	if _, diags := h.apply("ybm_amp_branch", tftypes.Value{}, withAttrs(dev, map[string]interface{}{"parent_branch": "dve"})); !strings.Contains(diagText(diags), "parent branch dve does not exist yet") {
+		t.Errorf("a fork of a branch that does not exist: %s", diagText(diags))
+	}
+	if time.Since(started) > 10*time.Second {
+		t.Errorf("a fork of a branch that does not exist waited %v", time.Since(started))
+	}
+
+	// In one apply the endpoint is created while the branch waits for it. It takes longer to come
+	// up than the wait for one to be declared, which only covers the declaring. The branch is
+	// declared only once the endpoint is up.
+	ampParentWriterGrace = 2 * time.Second
+	writerUp := time.Now().Add(time.Hour)
+	declaredEarly := false
+	setHook(func(observed []ampObserved) {
+		for i := range observed {
+			if observed[i].ID == ampKindEndpoint+"/"+pool+"/orders/main/primary" && time.Now().Before(writerUp) {
+				observed[i].State = "creating"
+			}
+			if observed[i].ID == ampKindBranch+"/"+pool+"/orders/dev" && time.Now().Before(writerUp) {
+				declaredEarly = true
+			}
+		}
+	})
+	done := make(chan []*tfprotov6.Diagnostic, 1)
+	go func() {
+		_, diags := h.with(t).apply("ybm_amp_branch", tftypes.Value{}, dev)
+		done <- diags
+	}()
+	time.Sleep(100 * time.Millisecond)
+	h.fake.mu.Lock()
+	writerUp = time.Now().Add(ampParentWriterGrace + time.Second)
+	h.fake.mu.Unlock()
+	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
+		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+	})
+	select {
+	case diags := <-done:
+		if hasErrors(diags) {
+			t.Fatalf("a branch created with main's read_write endpoint: %s", diagText(diags))
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the branch is still waiting")
+	}
+	h.fake.mu.Lock()
+	early := declaredEarly
+	h.fake.mu.Unlock()
+	if early {
+		t.Error("the branch was declared before main's read_write endpoint was up")
+	}
+	if !declared("dev") {
+		t.Fatal("the branch was not declared")
+	}
+	setHook(nil)
+
+	// AMP answers 503 to a fork it expects to accept shortly, and the agent retries it, so the
+	// resource reads error for a while. That is waited out.
+	retried := 0
+	setHook(func(observed []ampObserved) {
+		for i := range observed {
+			if observed[i].ID == ampKindBranch+"/"+pool+"/orders/staging" && retried < 3 {
+				retried++
+				observed[i].State, observed[i].Error = ampStateError, "HTTP 503: the parent branch has no password yet, so a fork of it "+
+					"would have none: retry once its first read_write endpoint, created with a password, is up (service_unavailable)"
+			}
+		}
+	})
+	mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "branch_name": "staging"})
+	if retried != 3 {
+		t.Errorf("the branch was reported as retried %d times, want 3", retried)
+	}
+	// One that AMP keeps refusing is given up on.
+	ampRetryLimit = 100 * time.Millisecond
+	t.Cleanup(func() { ampRetryLimit = 10 * time.Minute })
+	setHook(func(observed []ampObserved) {
+		for i := range observed {
+			if observed[i].ID == ampKindBranch+"/"+pool+"/orders/stuck" {
+				observed[i].State, observed[i].Error = ampStateError, "HTTP 503: the parent branch has no password yet (service_unavailable)"
+			}
+		}
+	})
+	_, diags := h.apply("ybm_amp_branch", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "branch_name": "stuck"})
+	if !strings.Contains(diagText(diags), "is still refused after being retried for 100ms: HTTP 503") {
+		t.Errorf("a branch AMP keeps refusing: %s", diagText(diags))
+	}
+	setHook(nil)
+
+	// A fork of a branch with no read_write endpoint needs its fork point given.
+	ampParentWriterGrace = 50 * time.Millisecond
+	feature := map[string]interface{}{"cluster_name": "orders", "branch_name": "feature", "parent_branch": "dev"}
+	_, diags = h.apply("ybm_amp_branch", tftypes.Value{}, feature)
+	for _, want := range []string{"branch dev of cluster orders has no read_write endpoint, which AMP reads the fork point from", "set fork_point_lsn"} {
+		if !strings.Contains(diagText(diags), want) {
+			t.Errorf("a fork of a branch without a read_write endpoint: want %q in: %s", want, diagText(diags))
+		}
+	}
+	mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, withAttrs(feature, map[string]interface{}{"fork_point_lsn": "0/16B3748"}))
+
+	// A read_write endpoint that does not come up fails the branch, with why.
+	h.fake.mu.Lock()
+	h.fake.managed["us-east-1"] = append(h.fake.managed["us-east-1"],
+		ampResource{Kind: ampKindEndpoint, Name: pool + "/orders/staging/rw", Spec: json.RawMessage(`{"role":"read_write"}`), Generation: 1})
+	h.fake.mu.Unlock()
+	setHook(func(observed []ampObserved) {
+		for i := range observed {
+			if observed[i].ID == ampKindEndpoint+"/"+pool+"/orders/staging/rw" {
+				observed[i].State, observed[i].Error = "rejected", "HTTP 400: connectivity.allowed_cidrs does not apply to cluster_ip (invalid_request)"
+			}
+		}
+	})
+	_, diags = h.apply("ybm_amp_branch", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "branch_name": "hotfix", "parent_branch": "staging"})
+	for _, want := range []string{"the read_write endpoint of branch staging, which this branch is forked from, did not become ready", "is rejected"} {
+		if !strings.Contains(diagText(diags), want) {
+			t.Errorf("a fork of a branch whose read_write endpoint failed: want %q in: %s", want, diagText(diags))
+		}
+	}
+	if declared("hotfix") {
+		t.Error("a branch was declared though its parent's read_write endpoint failed")
 	}
 }
 

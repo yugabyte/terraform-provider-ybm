@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -100,6 +101,90 @@ func ampClusterIDToTf(snap []ampEnvironmentResources, pool, clusterName string, 
 		return types.StringValue(id)
 	}
 	return optionalString(prior)
+}
+
+// ampParentWriterGrace is how long a new branch waits for its parent to have a read_write endpoint
+// declared. In one apply that endpoint is usually declared within moments of the branch, so a
+// parent with none after this long is taken to be one that will not get one. A var so tests can
+// run out of it without waiting.
+var ampParentWriterGrace = 3 * time.Minute
+
+// waitForAmpParentWriter waits until AMP can fork a new branch from its parent. AMP needs the
+// parent's read_write endpoint for two things: on main, the first one sets the cluster's
+// password, which a fork copies, so a fork of main before it is refused; and unless the fork point
+// is given, AMP forks at the parent's latest point, which it reads from that endpoint. The
+// endpoint is often created in the same apply as the branch, so the branch waits for it: as long
+// as it takes once it is declared, and ampParentWriterGrace until then, after which it fails and
+// says what to create.
+func waitForAmpParentWriter(ctx context.Context, scope ampScope, clusterName, parent string, forkPointGiven bool) error {
+	pool := scope.pool()
+	parentPath := ampBranchName(pool, clusterName, parent)
+	started := time.Now()
+	return ampPoll(ctx, "a read_write endpoint on branch "+parent, func(ctx context.Context) (string, error) {
+		snap, err := scope.snapshot(ctx)
+		if err != nil {
+			return "", err
+		}
+		env, ok := ampEnvDeclaring(snap, ampKindCluster, ampClusterName(pool, clusterName))
+		if !ok {
+			// Creating the branch reports the missing cluster.
+			return "", nil
+		}
+		if _, declared := findAmpDesired(env.Desired, ampKindBranch, parentPath); !declared {
+			if _, reported := findAmpObserved(env.Observed, ampKindBranch, parentPath); !reported {
+				// Creating the branch reports the missing parent.
+				return "", nil
+			}
+		}
+		// Only main, the branch the cluster is created with, can be without a password: a fork
+		// copies its parent's.
+		required, _ := ampBranchPasswordRequired(snap, pool, clusterName, parent)
+		needsPassword := required && parent == ampDefaultBranch
+		if !needsPassword && forkPointGiven {
+			return "", nil
+		}
+		writer := ampBranchWriter(env.Desired, parentPath)
+		if writer == "" {
+			if time.Since(started) < ampParentWriterGrace {
+				return fmt.Sprintf("branch %s has no read_write endpoint yet", parent), nil
+			}
+			if needsPassword {
+				return "", fmt.Errorf("branch %s of cluster %s has no read_write endpoint, so the cluster has no password yet, "+
+					"and AMP does not fork a branch without one. Create the read_write endpoint on %s, with a password, "+
+					"before this branch or in the same apply. %s", parent, clusterName, parent, ampDependsOnHint)
+			}
+			return "", fmt.Errorf("branch %s of cluster %s has no read_write endpoint, which AMP reads the fork point from. "+
+				"Create a read_write endpoint on %s before this branch or in the same apply, or set fork_point_lsn. %s",
+				parent, clusterName, parent, ampDependsOnHint)
+		}
+		done, waitingOn, err := ampResourceProgress(env.Desired, env.Observed, ampKindEndpoint, writer)
+		if err != nil {
+			return "", fmt.Errorf("the read_write endpoint of branch %s, which this branch is forked from, did not become ready: %v", parent, err)
+		}
+		if !done {
+			return waitingOn, nil
+		}
+		return "", nil
+	})
+}
+
+// ampDependsOnHint is for an endpoint that is in the configuration but was not started in time:
+// Terraform runs a limited number of resources at once, and waiting branches can hold them all.
+const ampDependsOnHint = "If the endpoint is in the configuration, make this branch depend on it with depends_on."
+
+// ampBranchWriter returns the path of the read_write endpoint declared on a branch, or "" when
+// there is none.
+func ampBranchWriter(desired []ampResource, branchPath string) string {
+	for _, r := range desired {
+		if r.Kind != ampKindEndpoint || !strings.HasPrefix(r.Name, branchPath+"/") {
+			continue
+		}
+		var spec ampEndpointSpec
+		if json.Unmarshal(r.Spec, &spec) == nil && spec.Role == ampRoleReadWrite {
+			return r.Name
+		}
+	}
+	return ""
 }
 
 // ampChildScope returns the scope of the cluster a branch or endpoint belongs to, and the region
@@ -260,6 +345,10 @@ func (r resourceAmpBranch) Create(ctx context.Context, req resource.CreateReques
 		parent = plan.ParentBranch.ValueString()
 	}
 	spec := ampBranchSpec{ForkPointLsn: plan.ForkPointLsn.ValueString()}
+	if err := waitForAmpParentWriter(ctx, scope, clusterName, parent, spec.ForkPointLsn != ""); err != nil {
+		resp.Diagnostics.AddError("Unable to create branch "+branchName, err.Error())
+		return
+	}
 	if parent != ampDefaultBranch {
 		snap, err := scope.snapshot(ctx)
 		if err != nil {

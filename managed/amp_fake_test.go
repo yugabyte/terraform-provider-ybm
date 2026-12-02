@@ -56,6 +56,9 @@ type fakeYcp struct {
 	noVersions bool
 	// noSharedClusters makes the account one for BYOC clusters, which is refused the shared routes.
 	noSharedClusters bool
+	// observedHook, when set, changes what a read reports, with the lock held: a test makes a
+	// resource report what AMP would, such as an error that is retried.
+	observedHook func(observed []ampObserved)
 }
 
 type fakeByocEnv struct {
@@ -216,16 +219,16 @@ func cutLast(name string) (parent, leaf string, ok bool) {
 // the cluster's is set, and a fork shares the cluster's.
 func (f *fakeYcp) observed(scope string, desired []ampResource) []ampObserved {
 	observed := fakeObserved(desired)
-	if f.noPasswordRequired {
-		return observed
-	}
 	for _, o := range observed {
-		if o.Kind != ampKindBranch {
+		if o.Kind != ampKindBranch || f.noPasswordRequired {
 			continue
 		}
 		cluster, branchName, _ := cutLast(strings.TrimPrefix(o.ID, ampKindBranch+"/"))
 		required := f.passwordOnEveryWriter || (branchName == ampDefaultBranch && !f.passwordSet[scope+"|"+cluster])
 		o.Attrs["password_required"] = strconv.FormatBool(required)
+	}
+	if f.observedHook != nil {
+		f.observedHook(observed)
 	}
 	return observed
 }
@@ -422,6 +425,9 @@ func newTfHarness(t *testing.T) *tfHarness {
 	t.Helper()
 	t.Setenv("YBM_FF_AMP", "true")
 	ampPollInterval = time.Millisecond
+	// A test whose branch waits for its parent's read_write endpoint gives up after this.
+	ampParentWriterGrace = 2 * time.Second
+	t.Cleanup(func() { ampParentWriterGrace = 3 * time.Minute })
 	t.Cleanup(func() { ampPollInterval = 10 * time.Second })
 	fastByocConflictRetries(t)
 
