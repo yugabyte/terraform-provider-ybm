@@ -560,6 +560,27 @@ type tfHarness struct {
 	t    *testing.T
 	srv  tfprotov6.ProviderServer
 	fake *fakeYcp
+	// private holds the private state Terraform keeps with each state value, by its String.
+	private map[string][]byte
+}
+
+// privateOf returns the private state kept with a state value.
+func (h *tfHarness) privateOf(state tftypes.Value) []byte {
+	if state.Type() == nil || state.IsNull() || h.private == nil {
+		return nil
+	}
+	return h.private[state.String()]
+}
+
+// keepPrivate keeps private state with a state value, as Terraform does.
+func (h *tfHarness) keepPrivate(state tftypes.Value, private []byte) {
+	if state.Type() == nil || state.IsNull() {
+		return
+	}
+	if h.private == nil {
+		h.private = map[string][]byte{}
+	}
+	h.private[state.String()] = private
 }
 
 func newTfHarness(t *testing.T) *tfHarness {
@@ -697,6 +718,7 @@ func (h *tfHarness) resourceType(name string) tftypes.Type {
 
 type tfPlanResult struct {
 	planned         tftypes.Value
+	private         []byte
 	requiresReplace bool
 	diags           []*tfprotov6.Diagnostic
 }
@@ -736,11 +758,12 @@ func (h *tfHarness) plan(name string, prior tftypes.Value, config map[string]int
 	}
 	resp, err := h.srv.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
 		TypeName: name, PriorState: dynamic(h.t, typ, prior), ProposedNewState: dynamic(h.t, typ, proposed), Config: dynamic(h.t, typ, cfg),
+		PriorPrivate: h.privateOf(prior),
 	})
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	res := tfPlanResult{diags: resp.Diagnostics, requiresReplace: len(resp.RequiresReplace) > 0}
+	res := tfPlanResult{diags: resp.Diagnostics, private: resp.PlannedPrivate, requiresReplace: len(resp.RequiresReplace) > 0}
 	if resp.PlannedState != nil {
 		res.planned, _ = resp.PlannedState.Unmarshal(typ)
 	}
@@ -761,7 +784,7 @@ func (h *tfHarness) apply(name string, prior tftypes.Value, config map[string]in
 	}
 	resp, err := h.srv.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
 		TypeName: name, PriorState: dynamic(h.t, typ, prior), PlannedState: dynamic(h.t, typ, p.planned),
-		Config: dynamic(h.t, typ, tfObject(h.t, typ, config)),
+		Config: dynamic(h.t, typ, tfObject(h.t, typ, config)), PlannedPrivate: p.private,
 	})
 	if err != nil {
 		h.t.Fatal(err)
@@ -777,6 +800,7 @@ func (h *tfHarness) apply(name string, prior tftypes.Value, config map[string]in
 		return prior, resp.Diagnostics
 	}
 	state, _ := resp.NewState.Unmarshal(typ)
+	h.keepPrivate(state, resp.Private)
 	h.requireConsistent(name, p.planned, state)
 	// Only warnings are left, the plan's and the apply's.
 	return state, append(p.diags, resp.Diagnostics...)
@@ -810,12 +834,27 @@ func (h *tfHarness) destroy(name string, prior tftypes.Value) []*tfprotov6.Diagn
 
 func (h *tfHarness) read(name string, prior tftypes.Value) tftypes.Value {
 	typ := h.resourceType(name)
-	resp, err := h.srv.ReadResource(context.Background(), &tfprotov6.ReadResourceRequest{TypeName: name, CurrentState: dynamic(h.t, typ, prior)})
+	resp, err := h.srv.ReadResource(context.Background(), &tfprotov6.ReadResourceRequest{
+		TypeName: name, CurrentState: dynamic(h.t, typ, prior), Private: h.privateOf(prior),
+	})
 	if err != nil || hasErrors(resp.Diagnostics) {
 		h.t.Fatalf("read %s: %v %s", name, err, diagText(resp.Diagnostics))
 	}
 	state, _ := resp.NewState.Unmarshal(typ)
+	h.keepPrivate(state, resp.Private)
 	return state
+}
+
+// importState imports a resource by its ID and reads it, as terraform import does.
+func (h *tfHarness) importState(name, id string) tftypes.Value {
+	typ := h.resourceType(name)
+	resp, err := h.srv.ImportResourceState(context.Background(), &tfprotov6.ImportResourceStateRequest{TypeName: name, ID: id})
+	if err != nil || hasErrors(resp.Diagnostics) || len(resp.ImportedResources) != 1 {
+		h.t.Fatalf("import %s %s: %v %s", name, id, err, diagText(resp.Diagnostics))
+	}
+	imported, _ := resp.ImportedResources[0].State.Unmarshal(typ)
+	h.keepPrivate(imported, resp.ImportedResources[0].Private)
+	return h.read(name, imported)
 }
 
 func attrString(t *testing.T, state tftypes.Value, name string) string {

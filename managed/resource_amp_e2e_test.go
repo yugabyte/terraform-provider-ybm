@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
@@ -549,22 +551,12 @@ func TestByocEnvironment(t *testing.T) {
 	if attrString(t, env, "environment_uuid") != "uuid-acme-prod" {
 		t.Errorf("environment_uuid = %q", attrString(t, env, "environment_uuid"))
 	}
-
-	// The agent reports its own region and placement when it enrolls, which replaces nothing.
-	h.fake.mu.Lock()
-	h.fake.byoc["acme-prod"].state, h.fake.byoc["acme-prod"].region, h.fake.byoc["acme-prod"].placement = "READY", "us-east1", "cloud"
-	h.fake.mu.Unlock()
-	env = h.read("ybm_amp_byoc_environment", env)
-	if attrString(t, env, "region") != "us-east1" || attrString(t, env, "placement") != "onprem" {
-		t.Errorf("environment = %v", env)
-	}
 	requirePlanNoop(t, h, "ybm_amp_byoc_environment", env, config)
 
-	// A registered environment has the placement its agent was installed with, so another one here
-	// is only recorded, in place, and the plan says so. Leaving it out keeps the configured one, and
-	// a new environment is registered with a new one without the warning.
+	// A registered environment keeps its placement: another one is refused, not recorded. Leaving it
+	// out keeps the registered one, and a new environment is registered with a new one.
 	p := h.plan("ybm_amp_byoc_environment", env, withAttrs(config, map[string]interface{}{"placement": "cloud"}))
-	if hasErrors(p.diags) || p.requiresReplace || !strings.Contains(diagText(p.diags), "Placement changes with the agent") {
+	if !strings.Contains(diagText(p.diags), "Placement cannot be changed") || p.requiresReplace {
 		t.Errorf("another placement: replace = %v, %s", p.requiresReplace, diagText(p.diags))
 	}
 	requirePlanNoop(t, h, "ybm_amp_byoc_environment", env, map[string]interface{}{"name": "Acme Prod"})
@@ -572,26 +564,99 @@ func TestByocEnvironment(t *testing.T) {
 		t.Errorf("a new environment with another placement: replace = %v, %s", p.requiresReplace, diagText(p.diags))
 	}
 
-	// A name that derives the same ID, as after an import, is not a replacement; another name is.
+	// It also keeps its name: one that derives the same ID, such as another case, is refused, and one
+	// that derives another ID is a new environment.
 	for name, replace := range map[string]bool{"acme-prod": false, "ACME PROD": false, "acme-staging": true} {
 		p := h.plan("ybm_amp_byoc_environment", env, withAttrs(config, map[string]interface{}{"name": name}))
-		if hasErrors(p.diags) || p.requiresReplace != replace {
+		if replace {
+			if len(p.diags) != 0 || !p.requiresReplace {
+				t.Errorf("renaming to %q: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
+			}
+		} else if !strings.Contains(diagText(p.diags), "Name cannot be changed") || p.requiresReplace {
 			t.Errorf("renaming to %q: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
 		}
 	}
-	// An import reads the UUID, and the placement the agent reported. The environment comes back
-	// under its original configuration, with the placement it was registered with.
-	imported := h.read("ybm_amp_byoc_environment", tfObject(t, h.resourceType("ybm_amp_byoc_environment"), map[string]interface{}{"environment_id": "acme-prod"}))
-	if attrString(t, imported, "environment_uuid") != "uuid-acme-prod" || attrString(t, imported, "placement") != "cloud" {
+	// A name that is the ID itself is no exception.
+	lower := mustApply(t, h, "ybm_amp_byoc_environment", tftypes.Value{}, map[string]interface{}{"name": "acme-dev"})
+	if p := h.plan("ybm_amp_byoc_environment", lower, map[string]interface{}{"name": "acme-DEV"}); !strings.Contains(diagText(p.diags), "Name cannot be changed") || p.requiresReplace {
+		t.Errorf("renaming acme-dev to acme-DEV: replace = %v, %s", p.requiresReplace, diagText(p.diags))
+	}
+
+	// The state has the placement the environment reports, which is the agent's once it enrolls, so
+	// a configuration that says otherwise is refused until it says the same.
+	h.fake.mu.Lock()
+	h.fake.byoc["acme-prod"].state, h.fake.byoc["acme-prod"].region, h.fake.byoc["acme-prod"].placement = "READY", "us-east1", "cloud"
+	h.fake.mu.Unlock()
+	env = h.read("ybm_amp_byoc_environment", env)
+	if attrString(t, env, "region") != "us-east1" || attrString(t, env, "placement") != "cloud" {
+		t.Errorf("environment = %v", env)
+	}
+	if p := h.plan("ybm_amp_byoc_environment", env, config); !strings.Contains(diagText(p.diags), "Placement cannot be changed") {
+		t.Errorf("the registered placement after the agent's: %s", diagText(p.diags))
+	}
+	enrolled := map[string]interface{}{"name": "Acme Prod", "placement": "cloud"}
+	requirePlanNoop(t, h, "ybm_amp_byoc_environment", env, enrolled)
+
+	// An import knows only the ID, so it records that as the name, and the next apply may record any
+	// name that derives it. From then on the name is kept.
+	imported := h.importState("ybm_amp_byoc_environment", "acme-prod")
+	if attrString(t, imported, "name") != "acme-prod" || attrString(t, imported, "environment_uuid") != "uuid-acme-prod" ||
+		attrString(t, imported, "placement") != "cloud" {
 		t.Errorf("imported environment = %v", imported)
 	}
-	state := mustApply(t, h, "ybm_amp_byoc_environment", imported, config)
-	if attrString(t, state, "name") != "Acme Prod" || attrString(t, state, "environment_id") != "acme-prod" || attrString(t, state, "placement") != "onprem" {
+	state := mustApply(t, h, "ybm_amp_byoc_environment", imported, enrolled)
+	if attrString(t, state, "name") != "Acme Prod" || attrString(t, state, "environment_id") != "acme-prod" || attrString(t, state, "placement") != "cloud" {
 		t.Errorf("imported environment = %v", state)
+	}
+	requirePlanNoop(t, h, "ybm_amp_byoc_environment", state, enrolled)
+	if p := h.plan("ybm_amp_byoc_environment", state, map[string]interface{}{"name": "ACME PROD"}); !strings.Contains(diagText(p.diags), "Name cannot be changed") {
+		t.Errorf("renaming after the import's apply: %s", diagText(p.diags))
 	}
 
 	if diags := h.destroy("ybm_amp_byoc_environment", env); hasErrors(diags) {
 		t.Fatal(diagText(diags))
+	}
+}
+
+// TestRefuseByocEnvironmentEdits covers what Update checks again: values unknown at plan time.
+func TestRefuseByocEnvironmentEdits(t *testing.T) {
+	registered := ByocEnvironment{EnvironmentID: types.StringValue("acme-prod"), Name: types.StringValue("acme-prod"), Placement: types.StringValue("cloud")}
+	cases := []struct {
+		about           string
+		name, placement types.String
+		imported        bool
+		refused         []string
+	}{
+		{"the same", types.StringValue("acme-prod"), types.StringValue("cloud"), false, nil},
+		{"placement left out", types.StringValue("acme-prod"), types.StringNull(), false, nil},
+		{"placement unknown", types.StringValue("acme-prod"), types.StringUnknown(), false, nil},
+		{"another placement", types.StringValue("acme-prod"), types.StringValue("onprem"), false, []string{"Placement cannot be changed"}},
+		{"another case", types.StringValue("Acme-Prod"), types.StringValue("cloud"), false, []string{"Name cannot be changed"}},
+		{"another case after an import", types.StringValue("Acme-Prod"), types.StringValue("cloud"), true, nil},
+		{"another placement after an import", types.StringValue("Acme-Prod"), types.StringValue("onprem"), true, []string{"Placement cannot be changed"}},
+		{"both", types.StringValue("ACME-PROD"), types.StringValue("onprem"), false, []string{"Name cannot be changed", "Placement cannot be changed"}},
+	}
+	for _, c := range cases {
+		var diags diag.Diagnostics
+		plan := registered
+		plan.Name, plan.Placement = c.name, c.placement
+		refuseByocEnvironmentEdits(&diags, registered, plan, c.imported)
+		var got []string
+		for _, d := range diags.Errors() {
+			got = append(got, d.Summary())
+		}
+		if strings.Join(got, ", ") != strings.Join(c.refused, ", ") {
+			t.Errorf("%s: refused %v, want %v", c.about, got, c.refused)
+		}
+	}
+	// A state without a placement, as before the environment reports one, refuses none.
+	var diags diag.Diagnostics
+	unregistered := registered
+	unregistered.Placement = types.StringNull()
+	plan := registered
+	plan.Placement = types.StringValue("onprem")
+	if refuseByocEnvironmentEdits(&diags, unregistered, plan, false); diags.HasError() {
+		t.Errorf("no placement in state: %v", diags)
 	}
 }
 
