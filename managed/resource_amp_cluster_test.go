@@ -19,7 +19,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
@@ -251,31 +250,28 @@ func TestReadAmpCluster(t *testing.T) {
 	}
 }
 
-// replacingAttributes returns the attributes of a resource whose change Terraform turns into a
-// replacement of it.
-func replacingAttributes(r resource.Resource) map[string]bool {
+// replacingAttributes returns the top-level attributes of a resource whose plan modifiers turn a
+// change of them into a replacement of the resource. Every kind of attribute keeps its plan
+// modifiers in a PlanModifiers field, which is read by reflection so that no kind is left out. A
+// replacement a resource asks for in its own ModifyPlan is not seen here; none of these does.
+func replacingAttributes(t *testing.T, r resource.Resource) map[string]bool {
 	ctx := context.Background()
 	var resp resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &resp)
 	replacing := map[string]bool{}
 	for name, a := range resp.Schema.Attributes {
-		var descriptions []string
-		switch a := a.(type) {
-		case schema.StringAttribute:
-			for _, m := range a.PlanModifiers {
-				descriptions = append(descriptions, m.Description(ctx))
-			}
-		case schema.Int64Attribute:
-			for _, m := range a.PlanModifiers {
-				descriptions = append(descriptions, m.Description(ctx))
-			}
-		case schema.SetAttribute:
-			for _, m := range a.PlanModifiers {
-				descriptions = append(descriptions, m.Description(ctx))
-			}
+		modifiers := reflect.ValueOf(a).FieldByName("PlanModifiers")
+		if !modifiers.IsValid() {
+			t.Errorf("%s: its plan modifiers cannot be read from a %T", name, a)
+			continue
 		}
-		for _, d := range descriptions {
-			if strings.Contains(d, "destroy and recreate") {
+		for i := 0; i < modifiers.Len(); i++ {
+			m, ok := modifiers.Index(i).Interface().(interface{ Description(context.Context) string })
+			if !ok {
+				t.Errorf("%s: a plan modifier of a %T has no description", name, a)
+				continue
+			}
+			if strings.Contains(m.Description(ctx), "destroy and recreate") {
 				replacing[name] = true
 			}
 		}
@@ -301,7 +297,7 @@ func TestAmpReplacingAttributesMatchTheSchemas(t *testing.T) {
 		for _, name := range tc.listed {
 			listed[name] = true
 		}
-		if replacing := replacingAttributes(tc.resource); !reflect.DeepEqual(replacing, listed) {
+		if replacing := replacingAttributes(t, tc.resource); !reflect.DeepEqual(replacing, listed) {
 			t.Errorf("%s: a change replaces it for %v, the provider lists %v", tc.name, replacing, listed)
 		}
 	}

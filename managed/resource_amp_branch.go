@@ -117,11 +117,12 @@ func ampChildScope(ctx context.Context, p provider, environmentId types.String, 
 	}
 	region, err := scope.clusterRegion(ctx, clusterName)
 	// Without an environment_id the cluster is looked for among the account's shared clusters, which
-	// an account for BYOC clusters is refused. The refusal says nothing of what was left out.
+	// an account for BYOC clusters is refused. That refusal says nothing of what was left out, so
+	// a 403 there is given the hint. It is only a hint: a 403 has other causes too.
 	var apiErr *ycpError
 	if !scope.isByoc() && errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
-		err = fmt.Errorf("this account has no shared clusters (%v). For a cluster in a BYOC environment, as one created with "+
-			"ybm_amp_byoc_cluster, set environment_id and storage_pool to the cluster's", err)
+		err = fmt.Errorf("%v. If cluster %s is in a BYOC environment, as one created with ybm_amp_byoc_cluster, "+
+			"set environment_id and storage_pool to the cluster's", err, clusterName)
 	}
 	return scope, region, err
 }
@@ -200,7 +201,7 @@ func (r resourceAmpBranch) ModifyPlan(ctx context.Context, req resource.ModifyPl
 		return
 	}
 	resp.Diagnostics.Append(checkAmpParentPlan(ctx, req.Plan)...)
-	resp.Diagnostics.Append(ampRefuseReplacement(req, "branch", "its endpoints and the branches forked from it", ampBranchFixedAttributes)...)
+	resp.Diagnostics.Append(ampRefuseReplacement(ctx, req, "branch", "data, endpoints or forks", ampBranchFixedAttributes)...)
 	var ttl types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("ttl"), &ttl)...)
 	if known(ttl.IsNull(), ttl.IsUnknown()) {

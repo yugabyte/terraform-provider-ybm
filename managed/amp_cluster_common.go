@@ -638,7 +638,7 @@ func setContains(s types.Set, v attr.Value) bool {
 // modifyAmpClusterPlan runs the plan-time checks of a cluster resource.
 // placement names the attributes that say where this kind of cluster is created.
 func modifyAmpClusterPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, placement ...string) {
-	resp.Diagnostics.Append(ampRefuseReplacement(req, "cluster", "its branches and endpoints", append(ampClusterFixedAttributes(), placement...))...)
+	resp.Diagnostics.Append(ampRefuseReplacement(ctx, req, "cluster", "data, branches or endpoints", append(ampClusterFixedAttributes(), placement...))...)
 	resp.Diagnostics.Append(checkExtensionsKept(ctx, req, "branch_extensions")...)
 }
 
@@ -652,14 +652,21 @@ func ampClusterFixedAttributes() []string {
 var ampBranchFixedAttributes = []string{"environment_id", "storage_pool", "cluster_name", "cluster_id", "branch_name", "parent_branch", "fork_point_lsn"}
 
 // ampRefuseReplacement returns an error for each of the attributes the plan changes on an existing
-// cluster or branch. AMP cannot change them in place, so Terraform would replace the resource,
-// and AMP deletes everything under a cluster or branch with it: one edited line would take the
-// branches and endpoints along, and only those planned for replacement themselves come back. So
-// the edit is refused, and replacing is left to an explicit destroy and create.
+// cluster or branch. AMP cannot change them in place, so Terraform would replace the resource:
+// destroy it and create a new, empty one. With force_destroy the destroy takes everything under
+// the resource with it, and only what is itself planned for replacement comes back; without it
+// the destroy is refused, part way through the apply. One edited line should do neither, so the
+// edit is refused, and replacing is left to an explicit destroy and create.
 //
-// A value that is not known yet is let through: it is the ID or name of a parent that is being
-// replaced, as with terraform apply -replace, and the resource must follow it.
-func ampRefuseReplacement(req resource.ModifyPlanRequest, what, dependents string, attributes []string) diag.Diagnostics {
+// A value that is not known yet is let through, and still replaces the resource. The provider
+// cannot tell why it is not known. Most often it is the ID or name of a parent that is itself
+// being replaced, by terraform apply -replace or by an edit of the parent, and the resource
+// follows it.
+//
+// terraform apply -replace together with such an edit is refused too: Terraform plans the edit
+// against the existing resource before it replaces it. Destroying the resource first, with
+// terraform destroy -target, is what lets the edit through.
+func ampRefuseReplacement(ctx context.Context, req resource.ModifyPlanRequest, what, lost string, attributes []string) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return diags
@@ -674,10 +681,27 @@ func ampRefuseReplacement(req resource.ModifyPlanRequest, what, dependents strin
 			continue
 		}
 		diags.AddAttributeError(path.Root(name), "Cannot be changed",
-			fmt.Sprintf("%s of an existing %s cannot be changed. It would mean a new %s, and %s are deleted with the old one. "+
-				"To change it, destroy the %s and create it again.", name, what, what, dependents, what))
+			fmt.Sprintf("%s of an existing %s cannot be changed, from %s to %s. It would mean a new %s in place of this one, without its %s. "+
+				"To change it, destroy the %s, for example with terraform destroy -target, and create it again.",
+				name, what, ampPlanValueString(ctx, req, name, prior[name]), ampPlanValueString(ctx, req, name, value), what, lost, what))
 	}
 	return diags
+}
+
+// ampPlanValueString returns a value of a resource's attribute as Terraform shows it.
+func ampPlanValueString(ctx context.Context, req resource.ModifyPlanRequest, name string, value tftypes.Value) string {
+	if value.IsNull() {
+		return "unset"
+	}
+	typ, diags := req.Plan.Schema.TypeAtPath(ctx, path.Root(name))
+	if diags.HasError() {
+		return value.String()
+	}
+	v, err := typ.ValueFromTerraform(ctx, value)
+	if err != nil {
+		return value.String()
+	}
+	return v.String()
 }
 
 // ampEndpointStatus is what the provider reads back for an endpoint: its configuration from the
