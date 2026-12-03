@@ -8,12 +8,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -71,6 +73,45 @@ func ampPgSettingsAttribute(description string) schema.Attribute {
 		ElementType: types.StringType,
 		Optional:    true,
 	}
+}
+
+// ampCIDRValidator checks that a string is a CIDR block, with the parse AMP uses. AMP refuses
+// what does not parse, a bare IP address most often, only after the endpoint is declared, so it
+// is caught here at plan time. The check here is a little stricter: AMP trims spaces around an
+// entry and skips an empty one, and both are refused here.
+type ampCIDRValidator struct{}
+
+func (ampCIDRValidator) Description(context.Context) string {
+	return "must be a CIDR block, such as 203.0.113.0/24"
+}
+
+func (v ampCIDRValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (ampCIDRValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	value := req.ConfigValue.ValueString()
+	if _, _, err := net.ParseCIDR(value); err == nil {
+		return
+	}
+	hint := "A valid one looks like 203.0.113.0/24."
+	trimmed := strings.TrimSpace(value)
+	if _, _, err := net.ParseCIDR(trimmed); err == nil {
+		hint = "Remove the spaces around it."
+	} else if net.ParseIP(value) != nil {
+		// A bare address: the block of just that address is what was meant. The length goes by
+		// how the address is written, since an IPv4 address written inside an IPv6 one, such as
+		// ::ffff:203.0.113.4, is 128 bits wide.
+		length := "/32"
+		if strings.Contains(value, ":") {
+			length = "/128"
+		}
+		hint = fmt.Sprintf("A prefix length is required, such as %s%s.", value, length)
+	}
+	resp.Diagnostics.AddAttributeError(req.Path, "Invalid CIDR block", fmt.Sprintf("%q is not a valid CIDR block. %s", value, hint))
 }
 
 func ampExtensionsAttribute(description string) schema.Attribute {
@@ -147,9 +188,10 @@ func ampEndpointAttributes() map[string]schema.Attribute {
 			PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown(), stringplanmodifier.RequiresReplaceIfConfigured()},
 		},
 		"allowed_cidrs": schema.SetAttribute{
-			Description: "CIDR blocks allowed to connect to the endpoint. Leave it unset to leave them as they are.",
+			Description: "CIDR blocks allowed to connect to the endpoint, such as 203.0.113.0/24, or 203.0.113.4/32 for one address. Leave it unset to leave them as they are.",
 			ElementType: types.StringType,
 			Optional:    true,
+			Validators:  []validator.Set{setvalidator.ValueStringsAre(ampCIDRValidator{})},
 		},
 		"state": schema.StringAttribute{
 			Description: "The state the endpoint last reported, such as ready or provisioning.",

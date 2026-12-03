@@ -20,6 +20,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
@@ -268,6 +269,49 @@ func TestAmpEndpointReplaceAttributesMatchTheSchema(t *testing.T) {
 		}
 		if replaces != listed[name] {
 			t.Errorf("%s: replaces the endpoint = %v, in ampEndpointReplaceAttributes = %v", name, replaces, listed[name])
+		}
+	}
+}
+
+// AMP parses each allowed CIDR with net.ParseCIDR and refuses what does not parse, so the same
+// parse is made at plan time, on the value as written: one with spaces around it, or an empty
+// one, is refused here though AMP would trim or skip it.
+func TestAmpCIDRValidator(t *testing.T) {
+	for value, wantError := range map[string]string{
+		"10.0.0.0/16":     "",
+		"49.36.48.170/32": "",
+		"10.0.0.5/8":      "", // host bits set: AMP accepts it
+		"2001:db8::/32":   "",
+		// A bare address is told the prefix length it needs. One written in IPv6 form is 128 bits
+		// wide even when it holds an IPv4 address, where /32 would be a block of every such address.
+		"49.36.48.170":        `"49.36.48.170" is not a valid CIDR block. A prefix length is required, such as 49.36.48.170/32.`,
+		"2001:db8::1":         `"2001:db8::1" is not a valid CIDR block. A prefix length is required, such as 2001:db8::1/128.`,
+		"::ffff:49.36.48.170": `"::ffff:49.36.48.170" is not a valid CIDR block. A prefix length is required, such as ::ffff:49.36.48.170/128.`,
+		// Anything else that does not parse is not told that it lacks a prefix length.
+		"10.0.0.0/33": `"10.0.0.0/33" is not a valid CIDR block. A valid one looks like 203.0.113.0/24.`,
+		"office":      `"office" is not a valid CIDR block. A valid one looks like 203.0.113.0/24.`,
+		"":            `"" is not a valid CIDR block. A valid one looks like 203.0.113.0/24.`,
+		" office ":    `" office " is not a valid CIDR block. A valid one looks like 203.0.113.0/24.`,
+		// A block that is valid but for the spaces around it is told only that.
+		" 10.0.0.0/16": `" 10.0.0.0/16" is not a valid CIDR block. Remove the spaces around it.`,
+		"10.0.0.0/16 ": `"10.0.0.0/16 " is not a valid CIDR block. Remove the spaces around it.`,
+	} {
+		var resp validator.StringResponse
+		ampCIDRValidator{}.ValidateString(context.Background(), validator.StringRequest{ConfigValue: types.StringValue(value)}, &resp)
+		got := ""
+		if resp.Diagnostics.HasError() {
+			got = resp.Diagnostics.Errors()[0].Detail()
+		}
+		if got != wantError {
+			t.Errorf("%q: error = %q, want %q", value, got, wantError)
+		}
+	}
+	// A value that is not known yet, as from another resource, is checked once it is.
+	for _, value := range []types.String{types.StringNull(), types.StringUnknown()} {
+		var resp validator.StringResponse
+		ampCIDRValidator{}.ValidateString(context.Background(), validator.StringRequest{ConfigValue: value}, &resp)
+		if resp.Diagnostics.HasError() {
+			t.Errorf("%v was refused: %v", value, resp.Diagnostics)
 		}
 	}
 }
