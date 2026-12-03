@@ -19,7 +19,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
@@ -251,24 +250,55 @@ func TestReadAmpCluster(t *testing.T) {
 	}
 }
 
-// The plan-time password check of a replaced endpoint goes by ampEndpointReplaceAttributes, so it
-// must name every attribute whose change replaces an endpoint, and no other.
-func TestAmpEndpointReplaceAttributesMatchTheSchema(t *testing.T) {
+// replacingAttributes returns the top-level attributes of a resource whose plan modifiers turn a
+// change of them into a replacement of the resource. Every kind of attribute keeps its plan
+// modifiers in a PlanModifiers field, which is read by reflection so that no kind is left out. A
+// replacement a resource asks for in its own ModifyPlan is not seen here; none of these does.
+func replacingAttributes(t *testing.T, r resource.Resource) map[string]bool {
+	ctx := context.Background()
 	var resp resource.SchemaResponse
-	(&resourceAmpEndpoint{}).Schema(context.Background(), resource.SchemaRequest{}, &resp)
-	listed := map[string]bool{}
-	for _, name := range ampEndpointReplaceAttributes {
-		listed[name] = true
-	}
+	r.Schema(ctx, resource.SchemaRequest{}, &resp)
+	replacing := map[string]bool{}
 	for name, a := range resp.Schema.Attributes {
-		replaces := false
-		if s, ok := a.(schema.StringAttribute); ok {
-			for _, m := range s.PlanModifiers {
-				replaces = replaces || strings.Contains(m.Description(context.Background()), "destroy and recreate")
+		modifiers := reflect.ValueOf(a).FieldByName("PlanModifiers")
+		if !modifiers.IsValid() {
+			t.Errorf("%s: its plan modifiers cannot be read from a %T", name, a)
+			continue
+		}
+		for i := 0; i < modifiers.Len(); i++ {
+			m, ok := modifiers.Index(i).Interface().(interface{ Description(context.Context) string })
+			if !ok {
+				t.Errorf("%s: a plan modifier of a %T has no description", name, a)
+				continue
+			}
+			if strings.Contains(m.Description(ctx), "destroy and recreate") {
+				replacing[name] = true
 			}
 		}
-		if replaces != listed[name] {
-			t.Errorf("%s: replaces the endpoint = %v, in ampEndpointReplaceAttributes = %v", name, replaces, listed[name])
+	}
+	return replacing
+}
+
+// The provider keeps its own lists of the attributes whose change replaces a resource: to refuse
+// such an edit of a cluster or a branch, and to check the password of an endpoint that is
+// replaced. Each must name every such attribute of its resource, and no other.
+func TestAmpReplacingAttributesMatchTheSchemas(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		resource resource.Resource
+		listed   []string
+	}{
+		{"ybm_amp_cluster", &resourceAmpCluster{}, append(ampClusterFixedAttributes(), "region")},
+		{"ybm_amp_byoc_cluster", &resourceByocCluster{}, append(ampClusterFixedAttributes(), "environment_id", "storage_pool")},
+		{"ybm_amp_branch", &resourceAmpBranch{}, ampBranchFixedAttributes},
+		{"ybm_amp_endpoint", &resourceAmpEndpoint{}, ampEndpointReplaceAttributes},
+	} {
+		listed := map[string]bool{}
+		for _, name := range tc.listed {
+			listed[name] = true
+		}
+		if replacing := replacingAttributes(t, tc.resource); !reflect.DeepEqual(replacing, listed) {
+			t.Errorf("%s: a change replaces it for %v, the provider lists %v", tc.name, replacing, listed)
 		}
 	}
 }

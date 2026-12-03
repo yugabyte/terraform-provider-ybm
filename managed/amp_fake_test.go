@@ -54,6 +54,8 @@ type fakeYcp struct {
 	// noVersions makes the fake a YCP without optimistic concurrency: reads carry no version and a
 	// write that sends expected_version is refused as an unknown field.
 	noVersions bool
+	// noSharedClusters makes the account one for BYOC clusters, which is refused the shared routes.
+	noSharedClusters bool
 }
 
 type fakeByocEnv struct {
@@ -160,6 +162,13 @@ func fakeObserved(desired []ampResource) []ampObserved {
 			}
 			if spec.Connectivity != nil && spec.Connectivity.Mode != "" {
 				attrs["connectivity_mode"] = spec.Connectivity.Mode
+			}
+			// As AMP, refuse allowed CIDRs on an endpoint reachable only inside its cluster.
+			if spec.Connectivity != nil && attrs["connectivity_mode"] == ampConnectivityClusterIP &&
+				spec.Connectivity.AllowedCidrs != nil && len(*spec.Connectivity.AllowedCidrs) > 0 {
+				observed = append(observed, ampObserved{Kind: r.Kind, ID: r.Kind + "/" + r.Name, State: "rejected", Attrs: attrs,
+					Error: "HTTP 400: connectivity.allowed_cidrs does not apply to cluster_ip (invalid_request)"})
+				continue
 			}
 		}
 		observed = append(observed, ampObserved{Kind: r.Kind, ID: r.Kind + "/" + r.Name, State: ampStateReady, Attrs: attrs})
@@ -272,6 +281,8 @@ func (f *fakeYcp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := strings.TrimPrefix(r.URL.Path, prefix)
 
 	switch {
+	case route == "/clusters" && f.noSharedClusters:
+		f.fail(w, &ycpError{StatusCode: http.StatusForbidden, Message: "Operation is not available for this account"})
 	case route == "/clusters":
 		f.serveManaged(w, r, body)
 	case route == "/environments" && r.Method == http.MethodPost:

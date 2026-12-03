@@ -259,9 +259,19 @@ func TestAeonPgClusterLifecycle(t *testing.T) {
 	requirePlanNoop(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector", "postgis"}}))
 	requirePlanError(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector"}}),
 		"Extension postgis cannot be removed")
-	if p := h.plan("ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"pg_version": 17})); !p.requiresReplace {
-		t.Error("a pg_version change does not force a replacement")
+	// What cannot be changed in place is refused. It would replace the cluster with a new, empty one.
+	for attr, v := range map[string]interface{}{
+		"pg_version": 17, "engine": "oracle", "cluster_name": "orders2", "region": "us-west-2",
+	} {
+		requirePlanError(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{attr: v}),
+			attr+" of an existing cluster cannot be changed")
 	}
+	// Setting what the cluster already has is no change.
+	requirePlanNoop(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"pg_version": 18, "engine": "postgres"}))
+	// The error names the two values, and how to make the change.
+	requirePlanError(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"pg_version": 17}),
+		"pg_version of an existing cluster cannot be changed, from 18 to 17")
+	requirePlanError(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"pg_version": 17}), "terraform destroy -target")
 
 	// Replacing the cluster gives it an unknown cluster_id, which replaces its endpoints too.
 	if p := h.plan("ybm_amp_endpoint", primary, withAttrs(primaryConfig, map[string]interface{}{"cluster_id": unknown{}})); !p.requiresReplace {
@@ -355,6 +365,18 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 	}
 	requirePlanNoop(t, h, "ybm_amp_branch", branch, branchConfig)
 
+	// A branch is not replaced by an edit: the new branch would have none of its endpoints or forks.
+	// It still follows a cluster that is replaced, whose new ID is not known in the plan.
+	for attr, v := range map[string]interface{}{
+		"fork_point_lsn": "0/16B3748", "parent_branch": "staging", "branch_name": "dev2", "cluster_name": "orders2", "cluster_id": "another-cluster",
+	} {
+		requirePlanError(t, h, "ybm_amp_branch", branch, withAttrs(branchConfig, map[string]interface{}{attr: v}),
+			attr+" of an existing branch cannot be changed")
+	}
+	if p := h.plan("ybm_amp_branch", branch, withAttrs(branchConfig, map[string]interface{}{"cluster_id": unknown{}})); hasErrors(p.diags) || !p.requiresReplace {
+		t.Errorf("a branch of a cluster that is replaced: replace = %v, %s", p.requiresReplace, diagText(p.diags))
+	}
+
 	branchConfig["pg_settings"] = map[string]string{}
 	branchConfig["extensions"] = []string{"vector", "postgis"}
 	branch = mustApply(t, h, "ybm_amp_branch", branch, branchConfig)
@@ -368,6 +390,13 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 	// A fork resolves its parent's ID and reads it back from the spec. It never set pg_settings,
 	// so adding an extension must not send any, which would wipe those it inherited.
 	childConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "feature", "parent_branch": "dev"}
+	// Removing a fork point is a change of it too: the branch would be forked at the parent's latest.
+	pinned := mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, withAttrs(childConfig, map[string]interface{}{"branch_name": "pinned", "fork_point_lsn": "0/16B3748"}))
+	requirePlanError(t, h, "ybm_amp_branch", pinned, withAttrs(childConfig, map[string]interface{}{"branch_name": "pinned"}),
+		"fork_point_lsn of an existing branch cannot be changed, from \"0/16B3748\" to unset")
+	if diags := h.destroy("ybm_amp_branch", pinned); hasErrors(diags) {
+		t.Fatal(diagText(diags))
+	}
 	child := mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, childConfig)
 	if spec := managedSpec(t, h, "us-east-1", ampKindBranch, pool+"/orders/feature"); spec["parent_branch_id"] != fakeID(pool+"/orders/dev") {
 		t.Errorf("child spec = %v", spec)
@@ -389,7 +418,8 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 
 	// A read-only replica of main, and the read-write endpoint of dev, which inherits the cluster's
 	// password and so takes none.
-	replicaConfig := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "replica", "cpu": "1", "allowed_cidrs": []string{}}
+	replicaConfig := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "replica", "cpu": "1", "connectivity_mode": "nlb_internal",
+		"allowed_cidrs": []string{}}
 	replica := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, replicaConfig)
 	if attrString(t, replica, "role") != "read_only" || attrString(t, replica, "branch_name") != "main" ||
 		attrString(t, replica, "host") != "replica.amp.example.com" || attrString(t, replica, "memory") != "8192Mi" {
@@ -403,7 +433,7 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 	replicaConfig["allowed_cidrs"] = []string{"10.0.0.0/16", "10.1.0.0/16"}
 	replica = mustApply(t, h, "ybm_amp_endpoint", replica, replicaConfig)
 	spec = managedSpec(t, h, "us-east-1", ampKindEndpoint, pool+"/orders/main/replica")
-	if fmt.Sprint(spec["resources"]) != "map[cpu:2 memory:32Gi]" || fmt.Sprint(spec["connectivity"]) != "map[allowed_cidrs:[10.0.0.0/16 10.1.0.0/16] mode:cluster_ip]" {
+	if fmt.Sprint(spec["resources"]) != "map[cpu:2 memory:32Gi]" || fmt.Sprint(spec["connectivity"]) != "map[allowed_cidrs:[10.0.0.0/16 10.1.0.0/16] mode:nlb_internal]" {
 		t.Errorf("replica spec = %v", spec)
 	}
 	requirePlanNoop(t, h, "ybm_amp_endpoint", replica, withAttrs(replicaConfig, map[string]interface{}{"allowed_cidrs": []string{"10.1.0.0/16", "10.0.0.0/16"}}))
@@ -416,6 +446,37 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 	}
 	if managedDeclared(h, "us-east-1", ampKindEndpoint, pool+"/orders/main/replica2") {
 		t.Error("an endpoint with an invalid CIDR block was declared")
+	}
+
+	// An endpoint reachable only inside its Kubernetes cluster takes no allowed CIDRs. AMP refuses
+	// them only after the endpoint is declared, so it is refused at plan time: for a new endpoint
+	// that asks for cluster_ip, and for an existing one that has it, whether it asked for it or not.
+	internalConfig := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "internal", "connectivity_mode": "cluster_ip"}
+	withCidrs := map[string]interface{}{"allowed_cidrs": []string{"10.0.0.0/16"}}
+	if _, diags := h.apply("ybm_amp_endpoint", tftypes.Value{}, withAttrs(internalConfig, withCidrs)); !strings.Contains(diagText(diags), "allowed_cidrs does not apply to connectivity_mode cluster_ip") {
+		t.Errorf("a cluster_ip endpoint with allowed CIDRs: %s", diagText(diags))
+	}
+	if managedDeclared(h, "us-east-1", ampKindEndpoint, pool+"/orders/main/internal") {
+		t.Error("a cluster_ip endpoint with allowed CIDRs was declared")
+	}
+	// A new endpoint that leaves the mode to the service is not checked at plan time, since the mode
+	// is not known there. AMP's own refusal fails the apply.
+	if _, diags := h.apply("ybm_amp_endpoint", tftypes.Value{}, withAttrs(withCidrs, map[string]interface{}{"cluster_name": "orders", "endpoint_name": "defaulted"})); !strings.Contains(diagText(diags), "connectivity.allowed_cidrs does not apply to cluster_ip") {
+		t.Errorf("an endpoint with allowed CIDRs and the default mode: %s", diagText(diags))
+	}
+	for _, config := range []map[string]interface{}{internalConfig, {"cluster_name": "orders", "endpoint_name": "internal"}} {
+		internal := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, config)
+		if attrString(t, internal, "connectivity_mode") != "cluster_ip" {
+			t.Fatalf("connectivity_mode = %s", attrString(t, internal, "connectivity_mode"))
+		}
+		requirePlanError(t, h, "ybm_amp_endpoint", internal, withAttrs(config, withCidrs), "allowed_cidrs does not apply to connectivity_mode cluster_ip")
+		// An empty list asks for none, and is fine.
+		if p := h.plan("ybm_amp_endpoint", internal, withAttrs(config, map[string]interface{}{"allowed_cidrs": []string{}})); hasErrors(p.diags) {
+			t.Errorf("a cluster_ip endpoint with an empty allowed_cidrs: %s", diagText(p.diags))
+		}
+		if diags := h.destroy("ybm_amp_endpoint", internal); hasErrors(diags) {
+			t.Fatal(diagText(diags))
+		}
 	}
 
 	rwConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "dev", "endpoint_name": "rw", "role": "read_write"}
@@ -584,9 +645,22 @@ func TestByocStoragePoolsAndClusters(t *testing.T) {
 		t.Errorf("main branch of cluster = %v", states[0])
 	}
 	requirePlanNoop(t, h, "ybm_amp_byoc_cluster", h.read("ybm_amp_byoc_cluster", states[0]), clusterConfig)
+	// Where a BYOC cluster is cannot be edited either. An environment that is replaced
+	// has an ID that is not known in the plan, and the cluster follows it.
+	for attr, v := range map[string]interface{}{"environment_id": "other", "storage_pool": "billing", "cluster_name": "b2"} {
+		requirePlanError(t, h, "ybm_amp_byoc_cluster", states[0], withAttrs(clusterConfig, map[string]interface{}{attr: v}),
+			attr+" of an existing cluster cannot be changed")
+	}
+	if p := h.plan("ybm_amp_byoc_cluster", states[0], withAttrs(clusterConfig, map[string]interface{}{"environment_id": unknown{}})); hasErrors(p.diags) || !p.requiresReplace {
+		t.Errorf("a cluster of an environment that is replaced: replace = %v, %s", p.requiresReplace, diagText(p.diags))
+	}
 
 	child := map[string]interface{}{"environment_id": "acme", "storage_pool": "payments", "cluster_name": "a"}
 	branch := mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, withAttrs(child, map[string]interface{}{"branch_name": "dev", "extensions": []string{"vector"}}))
+	for attr, v := range map[string]interface{}{"environment_id": "other", "storage_pool": "billing"} {
+		requirePlanError(t, h, "ybm_amp_branch", branch, withAttrs(child, map[string]interface{}{"branch_name": "dev", "extensions": []string{"vector"}, attr: v}),
+			attr+" of an existing branch cannot be changed")
+	}
 	if spec, _ := byocSpec(t, h, "acme", ampKindBranch, "payments/a/dev"); fmt.Sprint(spec["extensions"]) != "[vector]" {
 		t.Errorf("branch spec = %v", spec)
 	}
@@ -776,6 +850,27 @@ func TestAmpClusterExtensionsAreTheMainBranchs(t *testing.T) {
 			t.Errorf("%s: a first extension changed the cluster: cluster_id %s became %s", name, billingID, got)
 		}
 		requirePlanNoop(t, h, name, h.read(name, billing), withFirst)
+	}
+}
+
+// A branch or endpoint without environment_id is looked for among the account's shared clusters.
+// An account for BYOC clusters is refused there, and the error then hints at what may be missing.
+func TestAmpChildOfAByocClusterNeedsItsEnvironment(t *testing.T) {
+	h := newTfHarness(t)
+	h.fake.mu.Lock()
+	h.fake.noSharedClusters = true
+	h.fake.mu.Unlock()
+	for name, config := range map[string]map[string]interface{}{
+		"ybm_amp_branch":   {"cluster_name": "orders", "branch_name": "dev"},
+		"ybm_amp_endpoint": {"cluster_name": "orders", "endpoint_name": "replica"},
+	} {
+		_, diags := h.apply(name, tftypes.Value{}, config)
+		for _, want := range []string{"HTTP 403: Operation is not available for this account", "If cluster orders is in a BYOC environment",
+			"set environment_id and storage_pool"} {
+			if !strings.Contains(diagText(diags), want) {
+				t.Errorf("%s without environment_id on a BYOC account: want %q in: %s", name, want, diagText(diags))
+			}
+		}
 	}
 }
 

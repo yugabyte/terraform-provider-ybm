@@ -52,12 +52,12 @@ func ampStoragePoolAttribute(description string, required bool) schema.Attribute
 func (r *resourceByocCluster) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	attributes := ampClusterAttributes()
 	attributes["environment_id"] = schema.StringAttribute{
-		Description:   "The ID of the BYOC environment to create the cluster in. Changing it forces a new cluster.",
+		Description:   "The ID of the BYOC environment to create the cluster in. " + ampClusterFixed,
 		Required:      true,
 		PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 	}
 	attributes["storage_pool"] = ampStoragePoolAttribute(
-		"The name of the storage pool to create the cluster in, such as a ybm_amp_byoc_storage_pool's name. Changing it forces a new cluster.", true)
+		"The name of the storage pool to create the cluster in, such as a ybm_amp_byoc_storage_pool's name. "+ampClusterFixed, true)
 	resp.Schema = schema.Schema{
 		Description: `The resource to create a PostgreSQL cluster in a storage pool of a BYOC environment registered with ybm_amp_byoc_environment. ` +
 			`The cluster is created with its main branch once the environment's agent picks it up. ` +
@@ -250,7 +250,7 @@ func byocClusterConfigFromPlan(plan ByocCluster, prior *ByocCluster) ampClusterC
 }
 
 func (r resourceByocCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	modifyAmpClusterPlan(ctx, req, resp)
+	modifyAmpClusterPlan(ctx, req, resp, "environment_id", "storage_pool")
 }
 
 func (r resourceByocCluster) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {

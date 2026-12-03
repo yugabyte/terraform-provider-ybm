@@ -24,7 +24,7 @@ import (
 func (r *resourceAmpCluster) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	attributes := ampClusterAttributes()
 	attributes["region"] = schema.StringAttribute{
-		Description:   "The region to create the cluster in, for example us-east-1. Changing it forces a new cluster.",
+		Description:   "The region to create the cluster in, for example us-east-1. " + ampClusterFixed,
 		Required:      true,
 		PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 	}
@@ -66,7 +66,7 @@ func ampClusterConfigFromPlan(plan AmpCluster, prior *AmpCluster) ampClusterConf
 }
 
 func (r resourceAmpCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	modifyAmpClusterPlan(ctx, req, resp)
+	modifyAmpClusterPlan(ctx, req, resp, "region")
 }
 
 func (r resourceAmpCluster) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
