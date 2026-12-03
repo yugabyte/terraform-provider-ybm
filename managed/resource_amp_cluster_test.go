@@ -208,15 +208,15 @@ func TestAmpResourceProgress(t *testing.T) {
 }
 
 func TestReadAmpCluster(t *testing.T) {
-	// The main branch declares its extensions once any were added to those its cluster was created
-	// with, and then they are read from it.
+	// The main branch has the extensions its cluster was created with, those declared on it, and
+	// those the agent reports for it, such as its engine's.
 	desired := []ampResource{
 		{Kind: ampKindCluster, Name: "p/c", Spec: json.RawMessage(`{"extensions":["vector"]}`)},
 		{Kind: ampKindBranch, Name: "p/c/main", Spec: json.RawMessage(`{"pg_settings":{"work_mem":"32MB","jit":"off"},"extensions":["vector","postgis"]}`)},
 	}
 	observed := []ampObserved{
 		{Kind: ampKindCluster, ID: "cluster/p/c", State: "ready", Attrs: map[string]string{"id": "amp-uuid", "pg_version": "18", "engine": "postgres"}},
-		{Kind: ampKindBranch, ID: "branch/p/c/main", State: "ready", Attrs: map[string]string{"id": "main-uuid"}},
+		{Kind: ampKindBranch, ID: "branch/p/c/main", State: "ready", Attrs: map[string]string{"id": "main-uuid", "extensions": "age,vector"}},
 		{Kind: ampKindBranch, ID: "branch/p/c/dev", State: "provisioning", Attrs: map[string]string{"id": "dev-uuid"}},
 	}
 	s, found, err := readAmpCluster(desired, observed, "p", "c")
@@ -226,7 +226,7 @@ func TestReadAmpCluster(t *testing.T) {
 	// What the spec leaves out is read from what AMP applied.
 	want := ampClusterStatus{
 		Config: ampClusterConfig{PgVersion: 18, Engine: "postgres",
-			BranchPgSettings: &map[string]string{"work_mem": "32MB", "jit": "off"}, BranchExtensions: []string{"vector", "postgis"}},
+			BranchPgSettings: &map[string]string{"work_mem": "32MB", "jit": "off"}, BranchExtensions: []string{"age", "postgis", "vector"}},
 		ClusterID:   "amp-uuid",
 		State:       "ready",
 		BranchID:    "main-uuid",
@@ -235,9 +235,9 @@ func TestReadAmpCluster(t *testing.T) {
 	if !reflect.DeepEqual(s, want) {
 		t.Errorf("status = %+v", s)
 	}
-	// Until then they are the ones the cluster was created with.
+	// Before the agent reports it, they are those the cluster was created with.
 	seeded := []ampResource{desired[0], {Kind: ampKindBranch, Name: "p/c/main", Spec: json.RawMessage(`{"pg_settings":{"jit":"off"}}`)}}
-	if s, _, _ := readAmpCluster(seeded, observed, "p", "c"); fmt.Sprint(s.Config.BranchExtensions) != "[vector]" {
+	if s, _, _ := readAmpCluster(seeded, observed[:1], "p", "c"); fmt.Sprint(s.Config.BranchExtensions) != "[vector]" {
 		t.Errorf("extensions of a main branch that declares none = %v", s.Config.BranchExtensions)
 	}
 	// Until the agent reports the main branch, it has no ID.

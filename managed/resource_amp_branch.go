@@ -380,14 +380,22 @@ func (r resourceAmpBranch) Create(ctx context.Context, req resource.CreateReques
 		if err := waitForAmp(ctx, scope, targets); err != nil {
 			return fmt.Errorf("the branch did not become ready: %v", err)
 		}
-		// AMP refuses extensions on a new branch, so they are added once it exists.
+		// AMP refuses extensions on a new branch, so they are added once it exists, with those it
+		// started with from its parent.
 		if extensions := stringsFromTf(plan.Extensions); len(extensions) > 0 {
+			snap, err := scope.snapshot(ctx)
+			if err != nil {
+				return err
+			}
+			if env, ok := ampEnvDeclaring(snap, ampKindBranch, branchPath); ok {
+				extensions = ampWithExtensions(extensions, ampBranchExtensions(env, pool, clusterName, branchName, false))
+			}
 			items := []ampPatchItem{{Kind: ampKindBranch, Name: branchPath, Spec: ampBranchSpec{Extensions: extensions}}}
 			if err := scope.apply(ctx, region, ampIntentUpdate, items); err != nil {
 				return fmt.Errorf("unable to add extensions: %v", err)
 			}
 			if err := waitForAmp(ctx, scope, targets); err != nil {
-				return fmt.Errorf("the extensions were not added: %v", err)
+				return ampWithdrawRefused(ctx, scope, region, clusterName, branchName, fmt.Errorf("the extensions were not added: %v", err))
 			}
 		}
 		return nil
@@ -435,10 +443,11 @@ func resourceAmpBranchRead(ctx context.Context, scope ampScope, clusterName, bra
 		BranchName:    types.StringValue(branchName),
 		ForkPointLsn:  tfString(spec.ForkPointLsn),
 		PgSettings:    mapToTf(derefMap(spec.PgSettings), prior.PgSettings),
-		Extensions:    stringsToTf(spec.Extensions, prior.Extensions),
-		Ttl:           types.StringNull(),
-		ForceDestroy:  prior.ForceDestroy,
-		State:         types.StringValue("creating"),
+		Extensions: stringsToTf(ampKeptExtensions(ampBranchExtensions(env, pool, clusterName, branchName, !ampBranchRefused(env, branchPath)),
+			prior.Extensions), prior.Extensions),
+		Ttl:          types.StringNull(),
+		ForceDestroy: prior.ForceDestroy,
+		State:        types.StringValue("creating"),
 	}
 	if o, ok := findAmpObserved(env.Observed, ampKindBranch, branchPath); ok {
 		branch.BranchID = tfString(o.Attrs["id"])
@@ -505,6 +514,16 @@ func (r resourceAmpBranch) Update(ctx context.Context, req resource.UpdateReques
 	branchPath := ampBranchName(scope.pool(), clusterName, branchName)
 	// Settings Terraform has never managed are left out, so a fork keeps those it inherited.
 	spec := ampBranchSpec{PgSettings: managedMap(plan.PgSettings, state.PgSettings), Extensions: stringsFromTf(plan.Extensions)}
+	if spec.Extensions != nil {
+		snap, err := scope.snapshot(ctx)
+		if err != nil {
+			resp.Diagnostics.AddError("Unable to update branch "+branchName, err.Error())
+			return
+		}
+		if env, ok := ampEnvDeclaring(snap, ampKindBranch, branchPath); ok {
+			spec.Extensions = ampWithExtensions(spec.Extensions, ampBranchExtensions(env, scope.pool(), clusterName, branchName, false))
+		}
+	}
 	if spec.PgSettings != nil || spec.Extensions != nil {
 		items := []ampPatchItem{{Kind: ampKindBranch, Name: branchPath, Spec: spec}}
 		if err := scope.apply(ctx, region, ampIntentUpdate, items); err != nil {
@@ -513,6 +532,7 @@ func (r resourceAmpBranch) Update(ctx context.Context, req resource.UpdateReques
 		}
 	}
 	if err := waitForAmp(ctx, scope, []ampTarget{{Kind: ampKindBranch, Name: branchPath}}); err != nil {
+		err = ampWithdrawRefused(ctx, scope, region, clusterName, branchName, err)
 		resp.Diagnostics.AddError("Branch "+branchName+" did not converge", err.Error())
 		return
 	}
