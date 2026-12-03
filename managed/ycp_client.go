@@ -38,6 +38,7 @@ const (
 	ampDatabase = "postgres"
 
 	ampStateReady = "ready"
+	ampStateError = "error"
 )
 
 // Observed states the reconcile agent reports for a resource it cannot or will not converge.

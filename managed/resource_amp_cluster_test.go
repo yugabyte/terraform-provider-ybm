@@ -346,6 +346,39 @@ func TestAmpCIDRValidator(t *testing.T) {
 	}
 }
 
+// A refusal ends when the resource reads anything but the refusal or a retry in progress. Another
+// refusal after that starts the clock again, rather than counting from the first.
+func TestAmpRetryClock(t *testing.T) {
+	ampRetryLimit = 50 * time.Millisecond
+	t.Cleanup(func() { ampRetryLimit = 10 * time.Minute })
+	refused := ampObserved{Kind: ampKindBranch, ID: "branch/p/c/dev", State: ampStateError, Error: "HTTP 503: busy (service_unavailable)"}
+	retrying := ampObserved{Kind: ampKindBranch, ID: "branch/p/c/dev", State: "creating"}
+	ready := ampObserved{Kind: ampKindBranch, ID: "branch/p/c/dev", State: ampStateReady}
+	clock := ampRetryClock{}
+	if err := clock.check(refused); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	// A retry in progress does not end the refusal.
+	if err := clock.check(retrying); err != nil {
+		t.Fatal(err)
+	}
+	if err := clock.check(refused); err == nil || !strings.Contains(err.Error(), "branch p/c/dev is still refused after being retried") {
+		t.Fatalf("err = %v", err)
+	}
+	// Converging does.
+	if err := clock.check(ready); err != nil {
+		t.Fatal(err)
+	}
+	if err := clock.check(refused); err != nil {
+		t.Errorf("a new refusal counted from the first: %v", err)
+	}
+	// An error that is not retried is not timed here.
+	if err := clock.check(ampObserved{ID: "branch/p/c/dev", State: ampStateError, Error: "HTTP 400: no"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReadAmpEndpoint(t *testing.T) {
 	desired := []ampResource{{Kind: ampKindEndpoint, Name: "p/c/main/primary", Spec: json.RawMessage(
 		`{"role":"read_write","password":"pw123456","connectivity":{"allowed_cidrs":["10.0.0.0/16"]},"pg_settings":{"work_mem":"64MB"}}`)}}

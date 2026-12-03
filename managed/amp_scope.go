@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 	retry "github.com/sethvargo/go-retry"
@@ -256,10 +257,47 @@ type ampTarget struct {
 	Name string
 }
 
+// ampRetryLimit is how long a wait waits out a resource that AMP keeps refusing with a 503.
+// The refusal is meant to clear within moments, and one that does not is taken to be stuck. A
+// var so tests can run out of it without waiting.
+var ampRetryLimit = 10 * time.Minute
+
+// ampRetried reports whether AMP refused the resource with a 503 that the agent retries. AMP
+// answers 503 to what it expects to accept shortly, such as a fork of a branch whose password is
+// moments away, and the resource reads error until a retry succeeds.
+func ampRetried(o ampObserved) bool {
+	return o.State == ampStateError && strings.Contains(o.Error, "HTTP 503:")
+}
+
+// ampRetryClock times, for each resource, how long AMP has kept refusing it with a 503 that is
+// retried. Between retries a resource reads error and during one creating or updating, so a
+// refusal ends only when it reads anything else.
+type ampRetryClock map[string]time.Time
+
+// check returns an error once the resource has been refused for longer than ampRetryLimit.
+func (c ampRetryClock) check(o ampObserved) error {
+	switch {
+	case ampRetried(o):
+		if _, seen := c[o.ID]; !seen {
+			c[o.ID] = time.Now()
+		}
+		if time.Since(c[o.ID]) > ampRetryLimit {
+			return fmt.Errorf("%s is still refused after being retried for %v: %s", strings.Replace(o.ID, "/", " ", 1), ampRetryLimit, o.Error)
+		}
+	case o.State == "creating" || o.State == "updating":
+	default:
+		delete(c, o.ID)
+	}
+	return nil
+}
+
 // ampResourceProgress reports whether a resource has converged on its desired generation, what it
 // is waiting on if not, or the error that stops it ever converging.
 func ampResourceProgress(desired []ampResource, observed []ampObserved, kind, name string) (bool, string, error) {
 	o, ok := findAmpObserved(observed, kind, name)
+	if ok && ampRetried(o) {
+		return false, fmt.Sprintf("%s %s is to be retried: %s", kind, name, o.Error), nil
+	}
 	if ok && ampTerminalStates[o.State] {
 		return false, "", fmt.Errorf("%s %s is %s: %s", kind, name, o.State, o.Error)
 	}
@@ -321,6 +359,7 @@ func waitForAmp(ctx context.Context, scope ampScope, targets []ampTarget) error 
 	if scope.isByoc() {
 		what += " (check that the environment's agent is running)"
 	}
+	retried := ampRetryClock{}
 	return ampPoll(ctx, what, func(ctx context.Context) (string, error) {
 		snap, err := scope.snapshot(ctx)
 		if err != nil {
@@ -330,6 +369,11 @@ func waitForAmp(ctx context.Context, scope ampScope, targets []ampTarget) error 
 			env, ok := ampEnvDeclaring(snap, t.Kind, t.Name)
 			if !ok {
 				return "", fmt.Errorf("%s %s is not declared", t.Kind, t.Name)
+			}
+			if o, ok := findAmpObserved(env.Observed, t.Kind, t.Name); ok {
+				if err := retried.check(o); err != nil {
+					return "", err
+				}
 			}
 			done, waitingOn, err := ampResourceProgress(env.Desired, env.Observed, t.Kind, t.Name)
 			if err != nil || !done {
