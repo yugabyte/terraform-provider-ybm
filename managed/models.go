@@ -637,7 +637,6 @@ type AmpCluster struct {
 	Region           types.String   `tfsdk:"region"`
 	PgVersion        types.Int64    `tfsdk:"pg_version"`
 	Engine           types.String   `tfsdk:"engine"`
-	Extensions       []types.String `tfsdk:"extensions"`
 	BranchPgSettings types.Map      `tfsdk:"branch_pg_settings"`
 	BranchExtensions []types.String `tfsdk:"branch_extensions"`
 	BranchID         types.String   `tfsdk:"branch_id"`
@@ -655,7 +654,6 @@ type ByocCluster struct {
 	ClusterName      types.String   `tfsdk:"cluster_name"`
 	PgVersion        types.Int64    `tfsdk:"pg_version"`
 	Engine           types.String   `tfsdk:"engine"`
-	Extensions       []types.String `tfsdk:"extensions"`
 	BranchPgSettings types.Map      `tfsdk:"branch_pg_settings"`
 	BranchExtensions []types.String `tfsdk:"branch_extensions"`
 	BranchID         types.String   `tfsdk:"branch_id"`

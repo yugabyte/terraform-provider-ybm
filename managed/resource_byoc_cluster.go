@@ -246,7 +246,7 @@ func byocClusterConfigFromPlan(plan ByocCluster, prior *ByocCluster) ampClusterC
 	if prior != nil {
 		priorPg = prior.BranchPgSettings
 	}
-	return newAmpClusterConfig(plan.PgVersion, plan.Engine, plan.Extensions, plan.BranchPgSettings, plan.BranchExtensions, priorPg)
+	return newAmpClusterConfig(plan.PgVersion, plan.Engine, plan.BranchPgSettings, plan.BranchExtensions, priorPg)
 }
 
 func (r resourceByocCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -315,7 +315,6 @@ func resourceByocClusterRead(ctx context.Context, scope ampScope, clusterName st
 		ClusterName:      types.StringValue(clusterName),
 		PgVersion:        tfInt64(status.Config.PgVersion),
 		Engine:           tfString(status.Config.Engine),
-		Extensions:       stringsToTf(status.Config.Extensions, prior.Extensions),
 		BranchPgSettings: mapToTf(derefMap(status.Config.BranchPgSettings), prior.BranchPgSettings),
 		BranchExtensions: stringsToTf(status.Config.BranchExtensions, prior.BranchExtensions),
 		BranchID:         tfString(status.BranchID),

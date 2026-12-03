@@ -145,14 +145,19 @@ func TestAmpEndpointSpecLeavesUnsetValuesToTheService(t *testing.T) {
 
 func TestAmpClusterConfigLeavesUnsetValuesToTheService(t *testing.T) {
 	nullMap := types.MapNull(types.StringType)
-	c := newAmpClusterConfig(types.Int64Unknown(), types.StringUnknown(), nil, nullMap, nil, nullMap)
+	c := newAmpClusterConfig(types.Int64Unknown(), types.StringUnknown(), nullMap, nil, nullMap)
 	if b, _ := json.Marshal(c.clusterSpec()); string(b) != `{}` {
 		t.Errorf("cluster spec = %s", b)
 	}
 	if b, _ := json.Marshal(c.mainBranchSpec(true)); string(b) != `{}` {
 		t.Errorf("main branch spec = %s", b)
 	}
-	c = newAmpClusterConfig(types.Int64Value(17), types.StringValue("postgres"), nil, nullMap, []types.String{types.StringValue("vector")}, nullMap)
+	c = newAmpClusterConfig(types.Int64Value(17), types.StringValue("postgres"), nullMap, []types.String{types.StringValue("vector")}, nullMap)
+	// The main branch gets its extensions from the spec its cluster is created with. More are
+	// declared on the branch itself, once it exists.
+	if b, _ := json.Marshal(c.clusterSpec()); string(b) != `{"pg_version":17,"engine":"postgres","extensions":["vector"]}` {
+		t.Errorf("cluster spec = %s", b)
+	}
 	if b, _ := json.Marshal(c.mainBranchSpec(false)); string(b) != `{}` {
 		t.Errorf("a new main branch got extensions: %s", b)
 	}
@@ -203,9 +208,11 @@ func TestAmpResourceProgress(t *testing.T) {
 }
 
 func TestReadAmpCluster(t *testing.T) {
+	// The main branch declares its extensions once any were added to those its cluster was created
+	// with, and then they are read from it.
 	desired := []ampResource{
 		{Kind: ampKindCluster, Name: "p/c", Spec: json.RawMessage(`{"extensions":["vector"]}`)},
-		{Kind: ampKindBranch, Name: "p/c/main", Spec: json.RawMessage(`{"pg_settings":{"work_mem":"32MB","jit":"off"},"extensions":["postgis"]}`)},
+		{Kind: ampKindBranch, Name: "p/c/main", Spec: json.RawMessage(`{"pg_settings":{"work_mem":"32MB","jit":"off"},"extensions":["vector","postgis"]}`)},
 	}
 	observed := []ampObserved{
 		{Kind: ampKindCluster, ID: "cluster/p/c", State: "ready", Attrs: map[string]string{"id": "amp-uuid", "pg_version": "18", "engine": "postgres"}},
@@ -218,8 +225,8 @@ func TestReadAmpCluster(t *testing.T) {
 	}
 	// What the spec leaves out is read from what AMP applied.
 	want := ampClusterStatus{
-		Config: ampClusterConfig{PgVersion: 18, Engine: "postgres", Extensions: []string{"vector"},
-			BranchPgSettings: &map[string]string{"work_mem": "32MB", "jit": "off"}, BranchExtensions: []string{"postgis"}},
+		Config: ampClusterConfig{PgVersion: 18, Engine: "postgres",
+			BranchPgSettings: &map[string]string{"work_mem": "32MB", "jit": "off"}, BranchExtensions: []string{"vector", "postgis"}},
 		ClusterID:   "amp-uuid",
 		State:       "ready",
 		BranchID:    "main-uuid",
@@ -227,6 +234,11 @@ func TestReadAmpCluster(t *testing.T) {
 	}
 	if !reflect.DeepEqual(s, want) {
 		t.Errorf("status = %+v", s)
+	}
+	// Until then they are the ones the cluster was created with.
+	seeded := []ampResource{desired[0], {Kind: ampKindBranch, Name: "p/c/main", Spec: json.RawMessage(`{"pg_settings":{"jit":"off"}}`)}}
+	if s, _, _ := readAmpCluster(seeded, observed, "p", "c"); fmt.Sprint(s.Config.BranchExtensions) != "[vector]" {
+		t.Errorf("extensions of a main branch that declares none = %v", s.Config.BranchExtensions)
 	}
 	// Until the agent reports the main branch, it has no ID.
 	s, _, _ = readAmpCluster(desired, observed[:1], "p", "c")

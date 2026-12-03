@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +22,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -207,12 +207,6 @@ func ampClusterAttributes() map[string]schema.Attribute {
 			Validators:    []validator.String{stringvalidator.OneOf(ampEngines...)},
 			PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown(), stringplanmodifier.RequiresReplaceIfConfigured()},
 		},
-		"extensions": schema.SetAttribute{
-			Description:   "Extensions to install in the cluster. Changing it forces a new cluster; use branch_extensions to add extensions to the main branch in place.",
-			ElementType:   types.StringType,
-			Optional:      true,
-			PlanModifiers: []planmodifier.Set{setplanmodifier.RequiresReplace()},
-		},
 		"cluster_id": schema.StringAttribute{
 			Description:   "The ID of the cluster. Set a branch's or endpoint's cluster_id to it so that replacing the cluster replaces them too.",
 			Computed:      true,
@@ -224,7 +218,7 @@ func ampClusterAttributes() map[string]schema.Attribute {
 		},
 		"branch_pg_settings": ampPgSettingsAttribute(
 			"PostgreSQL settings of the main branch, such as work_mem. They apply to every endpoint on main; an endpoint's own pg_settings override them."),
-		"branch_extensions": ampExtensionsAttribute("Extensions to install in the main branch."),
+		"branch_extensions": ampExtensionsAttribute("Extensions to install in the main branch. A branch forked from main starts with them."),
 		"branch_id": schema.StringAttribute{
 			Description:   "The ID of the main branch.",
 			Computed:      true,
@@ -257,7 +251,6 @@ type ampEndpointConfig struct {
 type ampClusterConfig struct {
 	PgVersion        int64
 	Engine           string
-	Extensions       []string
 	BranchPgSettings *map[string]string
 	BranchExtensions []string
 }
@@ -296,11 +289,10 @@ func newAmpEndpointConfig(role string, plan AmpEndpoint, prior *AmpEndpoint) (am
 	return c, nil
 }
 
-func newAmpClusterConfig(pgVersion types.Int64, engine types.String, extensions []types.String,
+func newAmpClusterConfig(pgVersion types.Int64, engine types.String,
 	branchPgSettings types.Map, branchExtensions []types.String, priorBranchPgSettings types.Map) ampClusterConfig {
 	c := ampClusterConfig{
 		Engine:           stringOr(engine, ""),
-		Extensions:       stringsFromTf(extensions),
 		BranchPgSettings: managedMap(branchPgSettings, priorBranchPgSettings),
 		BranchExtensions: stringsFromTf(branchExtensions),
 	}
@@ -415,12 +407,15 @@ func ampDefaultMemory(cpu string) (string, error) {
 	return fmt.Sprintf("%dMi", int64(vcpus*8192)), nil
 }
 
+// clusterSpec returns the spec a cluster is created with. It carries the main branch's extensions,
+// which is how the main branch gets them from the start.
 func (c ampClusterConfig) clusterSpec() ampClusterSpec {
-	return ampClusterSpec{PgVersion: c.PgVersion, Engine: c.Engine, Extensions: c.Extensions}
+	return ampClusterSpec{PgVersion: c.PgVersion, Engine: c.Engine, Extensions: c.BranchExtensions}
 }
 
-// mainBranchSpec returns the main branch's spec. A new branch takes no extensions, so they are
-// only sent once the branch exists.
+// mainBranchSpec returns the main branch's spec. A new branch takes no extensions, and the main
+// branch has the cluster's from the start, so they are only declared on it once it exists, which
+// is how more are added.
 func (c ampClusterConfig) mainBranchSpec(exists bool) ampBranchSpec {
 	spec := ampBranchSpec{PgSettings: c.BranchPgSettings}
 	if exists {
@@ -660,7 +655,9 @@ func readAmpCluster(desired []ampResource, observed []ampObserved, pool, cluster
 	}
 	s.Config.PgVersion = cs.PgVersion
 	s.Config.Engine = cs.Engine
-	s.Config.Extensions = cs.Extensions
+	// The main branch's extensions are those the cluster was created with, until more are added,
+	// from when on the main branch declares them all.
+	s.Config.BranchExtensions = cs.Extensions
 	s.State = "creating"
 	if o, ok := findAmpObserved(observed, ampKindCluster, ampClusterName(pool, cluster)); ok {
 		s.ClusterID = o.Attrs["id"]
@@ -679,7 +676,9 @@ func readAmpCluster(desired []ampResource, observed []ampObserved, pool, cluster
 			return s, true, fmt.Errorf("unable to parse the spec of the main branch of cluster %s: %v", cluster, err)
 		}
 		s.Config.BranchPgSettings = bs.PgSettings
-		s.Config.BranchExtensions = bs.Extensions
+		if len(bs.Extensions) > 0 {
+			s.Config.BranchExtensions = bs.Extensions
+		}
 	}
 	// Until the agent reports the main branch, it has no ID.
 	s.BranchState = "creating"
@@ -727,8 +726,8 @@ func ampClusterTargets(pool, clusterName string) []ampTarget {
 	}
 }
 
-// createAmpCluster creates a cluster with its main branch, then adds the main branch's
-// extensions, which a new branch does not take.
+// createAmpCluster creates a cluster with its main branch. The main branch's extensions go in the
+// cluster's spec, so the branch has them from the start.
 func createAmpCluster(ctx context.Context, scope ampScope, region, clusterName string, config ampClusterConfig) (created bool, err error) {
 	pool := scope.pool()
 	if err := scope.apply(ctx, region, ampIntentCreate, ampCreateClusterItems(pool, clusterName, config)); err != nil {
@@ -736,16 +735,6 @@ func createAmpCluster(ctx context.Context, scope ampScope, region, clusterName s
 	}
 	if err := waitForAmp(ctx, scope, ampClusterTargets(pool, clusterName)); err != nil {
 		return true, fmt.Errorf("the cluster did not become ready: %v", err)
-	}
-	if len(config.BranchExtensions) > 0 {
-		items := []ampPatchItem{{Kind: ampKindBranch, Name: ampBranchName(pool, clusterName, ampDefaultBranch),
-			Spec: ampBranchSpec{Extensions: config.BranchExtensions}}}
-		if err := scope.apply(ctx, region, ampIntentUpdate, items); err != nil {
-			return true, fmt.Errorf("unable to add the main branch's extensions: %v", err)
-		}
-		if err := waitForAmp(ctx, scope, ampClusterTargets(pool, clusterName)); err != nil {
-			return true, fmt.Errorf("the main branch's extensions were not added: %v", err)
-		}
 	}
 	return true, nil
 }
@@ -768,10 +757,58 @@ func updateAmpCluster(ctx context.Context, scope ampScope, region, clusterName s
 		}
 	}
 	spec := config.mainBranchSpec(true)
+	// AMP cannot remove an extension from a branch, and a branch that declares fewer than it has
+	// is one AMP cannot converge. The plan-time check goes by the state, which records none for
+	// a cluster that was imported, so the set is checked here against what the main branch has,
+	// before anything is written.
+	if spec.Extensions != nil {
+		declared := map[string]bool{}
+		for _, name := range spec.Extensions {
+			declared[name] = true
+		}
+		var leftOut []string
+		for _, name := range ampMainBranchExtensions(snap, scope.pool(), clusterName) {
+			if !declared[name] {
+				leftOut = append(leftOut, name)
+			}
+		}
+		if len(leftOut) > 0 {
+			return fmt.Errorf("the main branch has extensions %s, which cannot be removed; add them to branch_extensions", strings.Join(leftOut, ", "))
+		}
+	}
 	if spec.PgSettings == nil && spec.Extensions == nil {
 		return nil
 	}
 	return scope.apply(ctx, region, ampIntentUpdate, []ampPatchItem{{Kind: ampKindBranch, Name: mainPath, Spec: spec}})
+}
+
+// ampMainBranchExtensions returns the extensions a cluster's main branch has, sorted: those the
+// cluster was created with or that were declared on the branch since, and those the agent
+// reports for it.
+func ampMainBranchExtensions(snap []ampEnvironmentResources, pool, cluster string) []string {
+	env, ok := ampEnvDeclaring(snap, ampKindCluster, ampClusterName(pool, cluster))
+	if !ok {
+		return nil
+	}
+	has := map[string]bool{}
+	if status, _, err := readAmpCluster(env.Desired, env.Observed, pool, cluster); err == nil {
+		for _, name := range status.Config.BranchExtensions {
+			has[name] = true
+		}
+	}
+	if o, ok := findAmpObserved(env.Observed, ampKindBranch, ampBranchName(pool, cluster, ampDefaultBranch)); ok {
+		for _, name := range strings.Split(o.Attrs["extensions"], ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				has[name] = true
+			}
+		}
+	}
+	names := make([]string, 0, len(has))
+	for name := range has {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // deleteAmpCluster deletes a cluster with its branches and endpoints. Unless forced, it refuses
