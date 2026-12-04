@@ -5,8 +5,10 @@ resource "ybm_amp_byoc_cluster" "example" {
 
   # Optional
   pg_version = 18
-  branch_pg_settings = {
-    max_connections = "200"
+  main_branch = {
+    pg_settings = {
+      max_connections = "200"
+    }
   }
 }
 

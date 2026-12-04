@@ -142,15 +142,15 @@ func TestAeonPgClusterLifecycle(t *testing.T) {
 	h := newTfHarness(t)
 	pool := testAccountID
 	config := map[string]interface{}{
-		"cluster_name":       "orders",
-		"region":             "us-east-1",
-		"branch_pg_settings": map[string]string{"work_mem": "32MB"},
-		"branch_extensions":  []string{"vector"},
+		"cluster_name":            "orders",
+		"region":                  "us-east-1",
+		"main_branch.pg_settings": map[string]string{"work_mem": "32MB"},
+		"main_branch.extensions":  []string{"vector"},
 	}
 	cluster := mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, config)
 	for attr, want := range map[string]string{
 		"state": "ready", "engine": "postgres", "environment_id": "managed-us-east-1", "cluster_id": fakeID(pool + "/orders"), "account_id": pool,
-		"branch_id": fakeID(pool + "/orders/main"), "branch_state": "ready",
+		"main_branch.id": fakeID(pool + "/orders/main"), "main_branch.state": "ready",
 	} {
 		if got := attrString(t, cluster, attr); got != want {
 			t.Errorf("%s = %q, want %q", attr, got, want)
@@ -228,7 +228,7 @@ func TestAeonPgClusterLifecycle(t *testing.T) {
 
 	// Settings: an emptied map clears them and reads back empty; removing the attribute after
 	// managing it clears them too; never setting it leaves them alone.
-	config["branch_pg_settings"] = map[string]string{}
+	config["main_branch.pg_settings"] = map[string]string{}
 	cluster = mustApply(t, h, "ybm_amp_cluster", cluster, config)
 	if spec := managedSpec(t, h, "us-east-1", ampKindBranch, pool+"/orders/main"); fmt.Sprint(spec["pg_settings"]) != "map[]" {
 		t.Errorf("branch pg_settings were not cleared: %v", spec["pg_settings"])
@@ -243,7 +243,7 @@ func TestAeonPgClusterLifecycle(t *testing.T) {
 
 	// Extensions are a set, and can be added but not removed. Adding one never replaces the cluster.
 	clusterID := attrString(t, cluster, "cluster_id")
-	config["branch_extensions"] = []string{"postgis", "vector"}
+	config["main_branch.extensions"] = []string{"postgis", "vector"}
 	if p := h.plan("ybm_amp_cluster", cluster, config); hasErrors(p.diags) || p.requiresReplace {
 		t.Errorf("adding an extension: replace = %v, %s", p.requiresReplace, diagText(p.diags))
 	}
@@ -258,8 +258,8 @@ func TestAeonPgClusterLifecycle(t *testing.T) {
 	if spec := managedSpec(t, h, "us-east-1", ampKindCluster, pool+"/orders"); fmt.Sprint(spec) != "map[extensions:[vector]]" {
 		t.Errorf("the cluster's spec was rewritten: %v", spec)
 	}
-	requirePlanNoop(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector", "postgis"}}))
-	requirePlanError(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector"}}),
+	requirePlanNoop(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"main_branch.extensions": []string{"vector", "postgis"}}))
+	requirePlanError(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"main_branch.extensions": []string{"vector"}}),
 		"Extension postgis cannot be removed")
 	// What cannot be changed in place is refused. It would replace the cluster with a new, empty one.
 	for attr, v := range map[string]interface{}{
@@ -564,23 +564,27 @@ func TestByocEnvironment(t *testing.T) {
 		t.Errorf("a new environment with another placement: replace = %v, %s", p.requiresReplace, diagText(p.diags))
 	}
 
-	// It also keeps its name: one that derives the same ID, such as another case, is refused, and one
-	// that derives another ID is a new environment.
+	// YCP keeps only the ID derived from the name: a name that derives the same ID, such as another
+	// case, is recorded in place with a warning, and one that derives another ID is a new environment.
 	for name, replace := range map[string]bool{"acme-prod": false, "ACME PROD": false, "acme-staging": true} {
 		p := h.plan("ybm_amp_byoc_environment", env, withAttrs(config, map[string]interface{}{"name": name}))
 		if replace {
 			if len(p.diags) != 0 || !p.requiresReplace {
 				t.Errorf("renaming to %q: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
 			}
-		} else if !strings.Contains(diagText(p.diags), "Name cannot be changed") || p.requiresReplace {
+		} else if hasErrors(p.diags) || !strings.Contains(diagText(p.diags), "Only the recorded name changes") || p.requiresReplace {
 			t.Errorf("renaming to %q: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
 		}
 	}
-	// A name that is the ID itself is no exception.
+	// The apply records the name and nothing else: the same environment, and no plan after it.
 	lower := mustApply(t, h, "ybm_amp_byoc_environment", tftypes.Value{}, map[string]interface{}{"name": "acme-dev"})
-	if p := h.plan("ybm_amp_byoc_environment", lower, map[string]interface{}{"name": "acme-DEV"}); !strings.Contains(diagText(p.diags), "Name cannot be changed") || p.requiresReplace {
-		t.Errorf("renaming acme-dev to acme-DEV: replace = %v, %s", p.requiresReplace, diagText(p.diags))
+	upper := mustApply(t, h, "ybm_amp_byoc_environment", lower, map[string]interface{}{"name": "acme-DEV"})
+	if attrString(t, upper, "name") != "acme-DEV" || attrString(t, upper, "environment_id") != "acme-dev" ||
+		attrString(t, upper, "environment_uuid") != attrString(t, lower, "environment_uuid") ||
+		attrString(t, upper, "agent_api_key") != attrString(t, lower, "agent_api_key") {
+		t.Errorf("renaming acme-dev to acme-DEV: %v", upper)
 	}
+	requirePlanNoop(t, h, "ybm_amp_byoc_environment", upper, map[string]interface{}{"name": "acme-DEV"})
 
 	// The state has the placement the environment reports, which is the agent's once it enrolls, so
 	// a configuration that says otherwise is refused until it says the same.
@@ -597,8 +601,8 @@ func TestByocEnvironment(t *testing.T) {
 	enrolled := map[string]interface{}{"name": "Acme Prod", "placement": "cloud"}
 	requirePlanNoop(t, h, "ybm_amp_byoc_environment", env, enrolled)
 
-	// An import knows only the ID, so it records that as the name, and the next apply may record any
-	// name that derives it. From then on the name is kept.
+	// An import knows only the ID, so it records that as the name, and the next apply records the
+	// configured one.
 	imported := h.importState("ybm_amp_byoc_environment", "acme-prod")
 	if attrString(t, imported, "name") != "acme-prod" || attrString(t, imported, "environment_uuid") != "uuid-acme-prod" ||
 		attrString(t, imported, "placement") != "cloud" {
@@ -609,9 +613,6 @@ func TestByocEnvironment(t *testing.T) {
 		t.Errorf("imported environment = %v", state)
 	}
 	requirePlanNoop(t, h, "ybm_amp_byoc_environment", state, enrolled)
-	if p := h.plan("ybm_amp_byoc_environment", state, map[string]interface{}{"name": "ACME PROD"}); !strings.Contains(diagText(p.diags), "Name cannot be changed") {
-		t.Errorf("renaming after the import's apply: %s", diagText(p.diags))
-	}
 
 	if diags := h.destroy("ybm_amp_byoc_environment", env); hasErrors(diags) {
 		t.Fatal(diagText(diags))
@@ -624,23 +625,20 @@ func TestRefuseByocEnvironmentEdits(t *testing.T) {
 	cases := []struct {
 		about           string
 		name, placement types.String
-		imported        bool
 		refused         []string
 	}{
-		{"the same", types.StringValue("acme-prod"), types.StringValue("cloud"), false, nil},
-		{"placement left out", types.StringValue("acme-prod"), types.StringNull(), false, nil},
-		{"placement unknown", types.StringValue("acme-prod"), types.StringUnknown(), false, nil},
-		{"another placement", types.StringValue("acme-prod"), types.StringValue("onprem"), false, []string{"Placement cannot be changed"}},
-		{"another case", types.StringValue("Acme-Prod"), types.StringValue("cloud"), false, []string{"Name cannot be changed"}},
-		{"another case after an import", types.StringValue("Acme-Prod"), types.StringValue("cloud"), true, nil},
-		{"another placement after an import", types.StringValue("Acme-Prod"), types.StringValue("onprem"), true, []string{"Placement cannot be changed"}},
-		{"both", types.StringValue("ACME-PROD"), types.StringValue("onprem"), false, []string{"Name cannot be changed", "Placement cannot be changed"}},
+		{"the same", types.StringValue("acme-prod"), types.StringValue("cloud"), nil},
+		{"placement left out", types.StringValue("acme-prod"), types.StringNull(), nil},
+		{"placement unknown", types.StringValue("acme-prod"), types.StringUnknown(), nil},
+		{"another placement", types.StringValue("acme-prod"), types.StringValue("onprem"), []string{"Placement cannot be changed"}},
+		{"another case", types.StringValue("Acme-Prod"), types.StringValue("cloud"), nil},
+		{"another case and placement", types.StringValue("ACME-PROD"), types.StringValue("onprem"), []string{"Placement cannot be changed"}},
 	}
 	for _, c := range cases {
 		var diags diag.Diagnostics
 		plan := registered
 		plan.Name, plan.Placement = c.name, c.placement
-		refuseByocEnvironmentEdits(&diags, registered, plan, c.imported)
+		refuseByocEnvironmentEdits(&diags, registered, plan)
 		var got []string
 		for _, d := range diags.Errors() {
 			got = append(got, d.Summary())
@@ -655,7 +653,7 @@ func TestRefuseByocEnvironmentEdits(t *testing.T) {
 	unregistered.Placement = types.StringNull()
 	plan := registered
 	plan.Placement = types.StringValue("onprem")
-	if refuseByocEnvironmentEdits(&diags, unregistered, plan, false); diags.HasError() {
+	if refuseByocEnvironmentEdits(&diags, unregistered, plan); diags.HasError() {
 		t.Errorf("no placement in state: %v", diags)
 	}
 }
@@ -694,7 +692,7 @@ func TestByocStoragePoolsAndClusters(t *testing.T) {
 				t.Parallel()
 				states[i] = mustApply(t, h.with(t), "ybm_amp_byoc_cluster", tftypes.Value{}, map[string]interface{}{
 					"environment_id": "acme", "storage_pool": "payments", "cluster_name": name,
-					"branch_pg_settings": map[string]string{"work_mem": "64MB"},
+					"main_branch.pg_settings": map[string]string{"work_mem": "64MB"},
 				})
 			})
 		}
@@ -708,11 +706,11 @@ func TestByocStoragePoolsAndClusters(t *testing.T) {
 		t.FailNow()
 	}
 	clusterConfig := map[string]interface{}{"environment_id": "acme", "storage_pool": "payments", "cluster_name": "a",
-		"branch_pg_settings": map[string]string{"work_mem": "64MB"}}
+		"main_branch.pg_settings": map[string]string{"work_mem": "64MB"}}
 	if attrString(t, states[0], "state") != "ready" || attrString(t, states[0], "storage_pool") != "payments" {
 		t.Errorf("cluster = %v", states[0])
 	}
-	if attrString(t, states[0], "branch_id") != fakeID("payments/a/main") || attrString(t, states[0], "branch_state") != "ready" {
+	if attrString(t, states[0], "main_branch.id") != fakeID("payments/a/main") || attrString(t, states[0], "main_branch.state") != "ready" {
 		t.Errorf("main branch of cluster = %v", states[0])
 	}
 	requirePlanNoop(t, h, "ybm_amp_byoc_cluster", h.read("ybm_amp_byoc_cluster", states[0]), clusterConfig)
@@ -747,7 +745,7 @@ func TestByocStoragePoolsAndClusters(t *testing.T) {
 	}
 
 	// Change the main branch in place.
-	clusterConfig["branch_pg_settings"] = map[string]string{"work_mem": "128MB"}
+	clusterConfig["main_branch.pg_settings"] = map[string]string{"work_mem": "128MB"}
 	state := mustApply(t, h, "ybm_amp_byoc_cluster", states[0], clusterConfig)
 	if spec, _ := byocSpec(t, h, "acme", ampKindBranch, "payments/a/main"); fmt.Sprint(spec["pg_settings"]) != "map[work_mem:128MB]" {
 		t.Errorf("main branch spec = %v", spec)
@@ -828,13 +826,13 @@ func TestByocClusterWaitsForTheAgent(t *testing.T) {
 	}
 	h.fake.setByocState("fresh", "DRAINING")
 	if _, diags := h.apply("ybm_amp_byoc_cluster", state, withAttrs(config, map[string]interface{}{
-		"branch_pg_settings": map[string]string{"work_mem": "64MB"},
+		"main_branch.pg_settings": map[string]string{"work_mem": "64MB"},
 	})); !strings.Contains(diagText(diags), "DRAINING") {
 		t.Errorf("a cluster was updated in a draining environment: %s", diagText(diags))
 	}
 }
 
-// A cluster has one set of extensions, its main branch's, declared as branch_extensions. A new
+// A cluster has one set of extensions, its main branch's, declared as main_branch.extensions. A new
 // cluster gets them in the one write that creates it, in the cluster's spec, and adding one later
 // is an update in place of the main branch that never replaces the cluster.
 func TestAmpClusterExtensionsAreTheMainBranchs(t *testing.T) {
@@ -843,8 +841,8 @@ func TestAmpClusterExtensionsAreTheMainBranchs(t *testing.T) {
 	h.fake.addByocPool("acme", "payments")
 
 	for name, config := range map[string]map[string]interface{}{
-		"ybm_amp_cluster":      {"cluster_name": "orders", "region": "us-east-1", "branch_extensions": []string{"vector"}},
-		"ybm_amp_byoc_cluster": {"environment_id": "acme", "storage_pool": "payments", "cluster_name": "orders", "branch_extensions": []string{"vector"}},
+		"ybm_amp_cluster":      {"cluster_name": "orders", "region": "us-east-1", "main_branch.extensions": []string{"vector"}},
+		"ybm_amp_byoc_cluster": {"environment_id": "acme", "storage_pool": "payments", "cluster_name": "orders", "main_branch.extensions": []string{"vector"}},
 	} {
 		for _, a := range h.schema(name).Block.Attributes {
 			if a.Name == "extensions" {
@@ -871,21 +869,21 @@ func TestAmpClusterExtensionsAreTheMainBranchs(t *testing.T) {
 		// An imported cluster has no extensions in its state, so the plan cannot tell that a set
 		// leaves one out. The main branch is declared with those it has as well, which AMP needs,
 		// and the state keeps only those configured.
-		identity := withAttrs(config, map[string]interface{}{"branch_extensions": nil})
+		identity := withAttrs(config, map[string]interface{}{"main_branch.extensions": nil})
 		imported := h.read(name, tfObject(t, h.resourceType(name), identity))
 		for _, fewer := range [][]string{{}, {"postgis"}} {
-			withFewer := withAttrs(config, map[string]interface{}{"branch_extensions": fewer})
+			withFewer := withAttrs(config, map[string]interface{}{"main_branch.extensions": fewer})
 			state := mustApply(t, h, name, imported, withFewer)
 			if _, mainSpec := specs(); !strings.Contains(fmt.Sprint(mainSpec["extensions"]), "vector") {
 				t.Errorf("%s: an imported cluster declared with %v: main branch spec %v", name, fewer, mainSpec)
 			}
-			if got := attrStrings(t, state, "branch_extensions"); fmt.Sprint(got) != fmt.Sprint(fewer) {
-				t.Errorf("%s: branch_extensions = %v, want %v", name, got, fewer)
+			if got := attrStrings(t, state, "main_branch.extensions"); fmt.Sprint(got) != fmt.Sprint(fewer) {
+				t.Errorf("%s: main_branch.extensions = %v, want %v", name, got, fewer)
 			}
 			requirePlanNoop(t, h, name, h.read(name, state), withFewer)
 		}
 
-		added := withAttrs(config, map[string]interface{}{"branch_extensions": []string{"vector", "postgis"}})
+		added := withAttrs(config, map[string]interface{}{"main_branch.extensions": []string{"vector", "postgis"}})
 		if p := h.plan(name, cluster, added); hasErrors(p.diags) || p.requiresReplace {
 			t.Errorf("%s: adding an extension: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
 		}
@@ -903,7 +901,7 @@ func TestAmpClusterExtensionsAreTheMainBranchs(t *testing.T) {
 		requirePlanNoop(t, h, name, h.read(name, cluster), added)
 
 		// A later change of something else keeps the set the main branch declares.
-		resized := withAttrs(added, map[string]interface{}{"branch_pg_settings": map[string]string{"work_mem": "64MB"}})
+		resized := withAttrs(added, map[string]interface{}{"main_branch.pg_settings": map[string]string{"work_mem": "64MB"}})
 		cluster = mustApply(t, h, name, cluster, resized)
 		if _, mainSpec := specs(); len(mainSpec["extensions"].([]interface{})) != 2 || fmt.Sprint(mainSpec["pg_settings"]) != "map[work_mem:64MB]" {
 			t.Errorf("%s: main branch spec after a change of its settings: %v", name, mainSpec)
@@ -911,10 +909,10 @@ func TestAmpClusterExtensionsAreTheMainBranchs(t *testing.T) {
 		requirePlanNoop(t, h, name, h.read(name, cluster), resized)
 
 		// A cluster created with no extensions gets its first one the same way, in place.
-		plain := withAttrs(config, map[string]interface{}{"cluster_name": "billing", "branch_extensions": nil})
+		plain := withAttrs(config, map[string]interface{}{"cluster_name": "billing", "main_branch.extensions": nil})
 		billing := mustApply(t, h, name, tftypes.Value{}, plain)
 		billingID := attrString(t, billing, "cluster_id")
-		withFirst := withAttrs(plain, map[string]interface{}{"branch_extensions": []string{"vector"}})
+		withFirst := withAttrs(plain, map[string]interface{}{"main_branch.extensions": []string{"vector"}})
 		if p := h.plan(name, billing, withFirst); hasErrors(p.diags) || p.requiresReplace {
 			t.Errorf("%s: a first extension: replace = %v, %s", name, p.requiresReplace, diagText(p.diags))
 		}
@@ -926,8 +924,8 @@ func TestAmpClusterExtensionsAreTheMainBranchs(t *testing.T) {
 	}
 }
 
-// A branch or endpoint without environment_id is looked for among the account's shared clusters.
-// An account for BYOC clusters is refused there, and the error then hints at what may be missing.
+// A branch or endpoint without environment_id is looked for among the account's shared clusters,
+// which an account for BYOC clusters is refused. A new one is refused at plan time there.
 func TestAmpChildOfAByocClusterNeedsItsEnvironment(t *testing.T) {
 	h := newTfHarness(t)
 	h.fake.mu.Lock()
@@ -937,13 +935,29 @@ func TestAmpChildOfAByocClusterNeedsItsEnvironment(t *testing.T) {
 		"ybm_amp_branch":   {"cluster_name": "orders", "branch_name": "dev"},
 		"ybm_amp_endpoint": {"cluster_name": "orders", "endpoint_name": "replica"},
 	} {
-		_, diags := h.apply(name, tftypes.Value{}, config)
-		for _, want := range []string{"HTTP 403: Operation is not available for this account", "If cluster orders is in a BYOC environment",
-			"set environment_id and storage_pool"} {
-			if !strings.Contains(diagText(diags), want) {
-				t.Errorf("%s without environment_id on a BYOC account: want %q in: %s", name, want, diagText(diags))
+		p := h.plan(name, tftypes.NewValue(h.resourceType(name), nil), config)
+		if !strings.Contains(diagText(p.diags), "Missing environment_id") || !strings.Contains(diagText(p.diags), "runs BYOC clusters only") {
+			t.Errorf("%s without environment_id on a BYOC account: plan %s", name, diagText(p.diags))
+		}
+		for _, d := range p.diags {
+			if d.Attribute == nil || d.Attribute.String() != tftypes.NewAttributePath().WithAttributeName("environment_id").String() {
+				t.Errorf("%s: the error is not on environment_id: %v", name, d.Attribute)
 			}
 		}
+		// With the environment, the check makes way for the usual ones.
+		byoc := withAttrs(config, map[string]interface{}{"environment_id": "acme", "storage_pool": "payments"})
+		if p := h.plan(name, tftypes.NewValue(h.resourceType(name), nil), byoc); strings.Contains(diagText(p.diags), "Missing environment_id") {
+			t.Errorf("%s with environment_id: %s", name, diagText(p.diags))
+		}
+	}
+}
+
+// A shared account passes the check.
+func TestAmpByocAccountCheckOnASharedAccount(t *testing.T) {
+	h := newTfHarness(t)
+	config := map[string]interface{}{"cluster_name": "orders", "branch_name": "dev"}
+	if p := h.plan("ybm_amp_branch", tftypes.NewValue(h.resourceType("ybm_amp_branch"), nil), config); strings.Contains(diagText(p.diags), "Missing environment_id") {
+		t.Errorf("shared account: %s", diagText(p.diags))
 	}
 }
 
@@ -1150,8 +1164,8 @@ func TestAmpExtensionsAMPAddedAreKept(t *testing.T) {
 
 	// An engine's extensions, with ones configured on top, for a shared and a BYOC cluster.
 	for name, config := range map[string]map[string]interface{}{
-		"ybm_amp_cluster":      {"cluster_name": "ai", "region": "us-east-1", "engine": "aidb", "branch_extensions": []string{"pgaudit"}},
-		"ybm_amp_byoc_cluster": {"environment_id": "acme", "storage_pool": "payments", "cluster_name": "ai", "engine": "aidb", "branch_extensions": []string{"pgaudit"}},
+		"ybm_amp_cluster":      {"cluster_name": "ai", "region": "us-east-1", "engine": "aidb", "main_branch.extensions": []string{"pgaudit"}},
+		"ybm_amp_byoc_cluster": {"environment_id": "acme", "storage_pool": "payments", "cluster_name": "ai", "engine": "aidb", "main_branch.extensions": []string{"pgaudit"}},
 	} {
 		mainSpec := func() map[string]interface{} {
 			if name == "ybm_amp_byoc_cluster" {
@@ -1161,29 +1175,29 @@ func TestAmpExtensionsAMPAddedAreKept(t *testing.T) {
 			return managedSpec(t, h, "us-east-1", ampKindBranch, testAccountID+"/ai/main")
 		}
 		cluster := mustApply(t, h, name, tftypes.Value{}, config)
-		if got := fmt.Sprint(attrStrings(t, cluster, "branch_extensions")); got != "[pgaudit]" {
-			t.Errorf("%s: branch_extensions = %s", name, got)
+		if got := fmt.Sprint(attrStrings(t, cluster, "main_branch.extensions")); got != "[pgaudit]" {
+			t.Errorf("%s: main_branch.extensions = %s", name, got)
 		}
 		requirePlanNoop(t, h, name, h.read(name, cluster), config)
 
-		added := withAttrs(config, map[string]interface{}{"branch_extensions": []string{"pgaudit", "postgis"}})
+		added := withAttrs(config, map[string]interface{}{"main_branch.extensions": []string{"pgaudit", "postgis"}})
 		cluster = mustApply(t, h, name, cluster, added)
 		if got := extensionsOf(mainSpec()); got != "[age pg_cron pgaudit pgvector postgis]" {
 			t.Errorf("%s: main branch declares %s", name, got)
 		}
-		if got := sorted(attrStrings(t, cluster, "branch_extensions")); fmt.Sprint(got) != "[pgaudit postgis]" {
-			t.Errorf("%s: branch_extensions = %v", name, got)
+		if got := sorted(attrStrings(t, cluster, "main_branch.extensions")); fmt.Sprint(got) != "[pgaudit postgis]" {
+			t.Errorf("%s: main_branch.extensions = %v", name, got)
 		}
 		requirePlanNoop(t, h, name, h.read(name, cluster), added)
 		// A change of something else keeps them.
-		resized := withAttrs(added, map[string]interface{}{"branch_pg_settings": map[string]string{"work_mem": "64MB"}})
+		resized := withAttrs(added, map[string]interface{}{"main_branch.pg_settings": map[string]string{"work_mem": "64MB"}})
 		cluster = mustApply(t, h, name, cluster, resized)
 		requirePlanNoop(t, h, name, h.read(name, cluster), resized)
 
 		// A name AMP refuses fails the apply. Once the configuration drops it, it is not declared
 		// again, and the cluster converges.
 		// The refused name is withdrawn, so the corrected configuration has nothing left to do.
-		misspelt := withAttrs(resized, map[string]interface{}{"branch_extensions": []string{"pgaudit", "postgis", "missing_pgtrgm"}})
+		misspelt := withAttrs(resized, map[string]interface{}{"main_branch.extensions": []string{"pgaudit", "postgis", "missing_pgtrgm"}})
 		failed, diags := h.apply(name, cluster, misspelt)
 		if !strings.Contains(diagText(diags), "missing_pgtrgm are not in the catalog") || !strings.Contains(diagText(diags), "are no longer declared") {
 			t.Errorf("%s: an extension AMP refuses: %s", name, diagText(diags))
@@ -1218,7 +1232,7 @@ func TestAmpExtensionsAMPAddedAreKept(t *testing.T) {
 	}
 
 	// A fork's extensions from its parent, with ones configured on top.
-	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1", "branch_extensions": []string{"vector"}})
+	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1", "main_branch.extensions": []string{"vector"}})
 	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
 		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
 	})
@@ -1529,4 +1543,61 @@ func TestAeonPgCreateFailsWhenTheClusterDisappears(t *testing.T) {
 			t.Errorf("%s: saved state for a cluster that does not exist: %v", name, state)
 		}
 	}
+}
+
+// main_branch is computed, so Terraform alone would keep the prior one when it is removed from the
+// configuration. Removing it stops managing the main branch's settings, as removing pg_settings
+// does, and a cluster that never set it plans no change.
+func TestAmpMainBranchRemoved(t *testing.T) {
+	h := newTfHarness(t)
+	pool := testAccountID
+	config := map[string]interface{}{"cluster_name": "orders", "region": "us-east-1", "main_branch.pg_settings": map[string]string{"work_mem": "32MB"}}
+	cluster := mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, config)
+	mainID := attrString(t, cluster, "main_branch.id")
+	removed := map[string]interface{}{"cluster_name": "orders", "region": "us-east-1"}
+	p := h.plan("ybm_amp_cluster", cluster, removed)
+	if hasErrors(p.diags) || p.requiresReplace || attrString(t, p.planned, "main_branch.id") != mainID ||
+		attrStringMap(t, p.planned, "main_branch.pg_settings") != nil {
+		t.Errorf("removing main_branch: replace = %v, planned %v, %s", p.requiresReplace, p.planned, diagText(p.diags))
+	}
+	cluster = mustApply(t, h, "ybm_amp_cluster", cluster, removed)
+	if spec := managedSpec(t, h, "us-east-1", ampKindBranch, pool+"/orders/main"); fmt.Sprint(spec["pg_settings"]) != "map[]" {
+		t.Errorf("removing main_branch did not clear its pg_settings: %v", spec["pg_settings"])
+	}
+	requirePlanNoop(t, h, "ybm_amp_cluster", h.read("ybm_amp_cluster", cluster), removed)
+
+	plain := mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "billing", "region": "us-east-1"})
+	if attrString(t, plain, "main_branch.id") == "" {
+		t.Errorf("a cluster without main_branch has no main branch ID: %v", plain)
+	}
+	requirePlanNoop(t, h, "ybm_amp_cluster", h.read("ybm_amp_cluster", plain), map[string]interface{}{"cluster_name": "billing", "region": "us-east-1"})
+}
+
+// Leaving extensions unset stops managing them: AMP cannot remove an extension, so the branch keeps
+// them, and nothing is refused. This is what removing main_branch, or a branch's extensions, does.
+func TestAmpExtensionsUnsetStopsManagingThem(t *testing.T) {
+	h := newTfHarness(t)
+	pool := testAccountID
+	config := map[string]interface{}{"cluster_name": "orders", "region": "us-east-1", "main_branch.extensions": []string{"vector"}}
+	cluster := mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, config)
+	cluster = mustApply(t, h, "ybm_amp_cluster", cluster, withAttrs(config, map[string]interface{}{"main_branch.extensions": []string{"vector", "postgis"}}))
+	removed := map[string]interface{}{"cluster_name": "orders", "region": "us-east-1"}
+	cluster = mustApply(t, h, "ybm_amp_cluster", cluster, removed)
+	if got := attrStrings(t, cluster, "main_branch.extensions"); got != nil {
+		t.Errorf("main_branch.extensions after removing main_branch = %v, want unset", got)
+	}
+	if got := fmt.Sprint(managedSpec(t, h, "us-east-1", ampKindBranch, pool+"/orders/main")["extensions"]); got != "[postgis vector]" && got != "[vector postgis]" {
+		t.Errorf("the main branch lost its extensions: %s", got)
+	}
+	requirePlanNoop(t, h, "ybm_amp_cluster", h.read("ybm_amp_cluster", cluster), removed)
+	// Setting some again manages those again, and the branch keeps the others.
+	again := withAttrs(removed, map[string]interface{}{"main_branch.extensions": []string{"vector"}})
+	cluster = mustApply(t, h, "ybm_amp_cluster", cluster, again)
+	if got := fmt.Sprint(attrStrings(t, cluster, "main_branch.extensions")); got != "[vector]" {
+		t.Errorf("main_branch.extensions = %s, want [vector]", got)
+	}
+	if got := fmt.Sprint(managedSpec(t, h, "us-east-1", ampKindBranch, pool+"/orders/main")["extensions"]); got != "[postgis vector]" && got != "[vector postgis]" {
+		t.Errorf("the main branch lost an extension: %s", got)
+	}
+	requirePlanNoop(t, h, "ybm_amp_cluster", h.read("ybm_amp_cluster", cluster), again)
 }

@@ -74,6 +74,34 @@ func checkAmpParentPlan(ctx context.Context, plan tfsdk.Plan) diag.Diagnostics {
 	return diags
 }
 
+// checkAmpByocAccountPlan refuses, at plan time, a new branch or endpoint without environment_id
+// on an account for BYOC clusters. Without it the cluster is looked for among the account's shared
+// clusters, which such an account is refused, so the apply would fail with only a 403. An
+// account's shared clusters are listed once per new resource; any other error of that listing is
+// left to the apply, which reports it in full.
+func checkAmpByocAccountPlan(ctx context.Context, p provider, req resource.ModifyPlanRequest) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if !p.configured || !req.State.Raw.IsNull() {
+		return diags
+	}
+	var environmentId types.String
+	if req.Config.GetAttribute(ctx, path.Root("environment_id"), &environmentId).HasError() || !environmentId.IsNull() {
+		return diags
+	}
+	accountId, ok, _ := getAccountId(ctx, p.client)
+	if !ok {
+		return diags
+	}
+	_, err := listAmpManagedResources(ctx, p.client, accountId)
+	var apiErr *ycpError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+		diags.AddAttributeError(path.Root("environment_id"), "Missing environment_id",
+			"This account runs BYOC clusters only, so a branch or endpoint needs the environment_id and storage_pool "+
+				"of its cluster, as set on its ybm_amp_byoc_cluster.")
+	}
+	return diags
+}
+
 // ampClusterID returns the ID the agent reported for a cluster, or "" before it has.
 func ampClusterID(snap []ampEnvironmentResources, pool, clusterName string) string {
 	return ampObservedID(snap, ampKindCluster, ampClusterName(pool, clusterName))
@@ -293,13 +321,14 @@ func (r resourceAmpBranch) ModifyPlan(ctx context.Context, req resource.ModifyPl
 		return
 	}
 	resp.Diagnostics.Append(checkAmpParentPlan(ctx, req.Plan)...)
+	resp.Diagnostics.Append(checkAmpByocAccountPlan(ctx, r.p, req)...)
 	resp.Diagnostics.Append(ampRefuseReplacement(ctx, req, "branch", "data, endpoints or forks", ampBranchFixedAttributes)...)
 	var ttl types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("ttl"), &ttl)...)
 	if known(ttl.IsNull(), ttl.IsUnknown()) {
 		resp.Diagnostics.AddAttributeError(path.Root("ttl"), "Not supported yet", "Branches cannot expire yet. Remove ttl.")
 	}
-	resp.Diagnostics.Append(checkExtensionsKept(ctx, req, "extensions")...)
+	resp.Diagnostics.Append(checkExtensionsKept(ctx, req.Plan, req.State, path.Root("extensions"))...)
 }
 
 // ampObservedID returns the AMP ID of a resource the agent has reported.

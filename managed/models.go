@@ -632,35 +632,37 @@ type AmpCredentials struct {
 }
 
 type AmpCluster struct {
-	AccountID        types.String   `tfsdk:"account_id"`
-	ClusterName      types.String   `tfsdk:"cluster_name"`
-	Region           types.String   `tfsdk:"region"`
-	PgVersion        types.Int64    `tfsdk:"pg_version"`
-	Engine           types.String   `tfsdk:"engine"`
-	BranchPgSettings types.Map      `tfsdk:"branch_pg_settings"`
-	BranchExtensions []types.String `tfsdk:"branch_extensions"`
-	BranchID         types.String   `tfsdk:"branch_id"`
-	BranchState      types.String   `tfsdk:"branch_state"`
-	ForceDestroy     types.Bool     `tfsdk:"force_destroy"`
-	ClusterID        types.String   `tfsdk:"cluster_id"`
-	EnvironmentID    types.String   `tfsdk:"environment_id"`
-	State            types.String   `tfsdk:"state"`
+	AccountID     types.String `tfsdk:"account_id"`
+	ClusterName   types.String `tfsdk:"cluster_name"`
+	Region        types.String `tfsdk:"region"`
+	PgVersion     types.Int64  `tfsdk:"pg_version"`
+	Engine        types.String `tfsdk:"engine"`
+	MainBranch    types.Object `tfsdk:"main_branch"`
+	ForceDestroy  types.Bool   `tfsdk:"force_destroy"`
+	ClusterID     types.String `tfsdk:"cluster_id"`
+	EnvironmentID types.String `tfsdk:"environment_id"`
+	State         types.String `tfsdk:"state"`
 }
 
 type ByocCluster struct {
-	AccountID        types.String   `tfsdk:"account_id"`
-	EnvironmentID    types.String   `tfsdk:"environment_id"`
-	StoragePool      types.String   `tfsdk:"storage_pool"`
-	ClusterName      types.String   `tfsdk:"cluster_name"`
-	PgVersion        types.Int64    `tfsdk:"pg_version"`
-	Engine           types.String   `tfsdk:"engine"`
-	BranchPgSettings types.Map      `tfsdk:"branch_pg_settings"`
-	BranchExtensions []types.String `tfsdk:"branch_extensions"`
-	BranchID         types.String   `tfsdk:"branch_id"`
-	BranchState      types.String   `tfsdk:"branch_state"`
-	ForceDestroy     types.Bool     `tfsdk:"force_destroy"`
-	ClusterID        types.String   `tfsdk:"cluster_id"`
-	State            types.String   `tfsdk:"state"`
+	AccountID     types.String `tfsdk:"account_id"`
+	EnvironmentID types.String `tfsdk:"environment_id"`
+	StoragePool   types.String `tfsdk:"storage_pool"`
+	ClusterName   types.String `tfsdk:"cluster_name"`
+	PgVersion     types.Int64  `tfsdk:"pg_version"`
+	Engine        types.String `tfsdk:"engine"`
+	MainBranch    types.Object `tfsdk:"main_branch"`
+	ForceDestroy  types.Bool   `tfsdk:"force_destroy"`
+	ClusterID     types.String `tfsdk:"cluster_id"`
+	State         types.String `tfsdk:"state"`
+}
+
+// AmpMainBranch is a cluster's main_branch: the branch the cluster is created with.
+type AmpMainBranch struct {
+	PgSettings types.Map      `tfsdk:"pg_settings"`
+	Extensions []types.String `tfsdk:"extensions"`
+	ID         types.String   `tfsdk:"id"`
+	State      types.String   `tfsdk:"state"`
 }
 
 type ByocStoragePool struct {
