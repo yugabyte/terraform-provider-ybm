@@ -75,10 +75,11 @@ func checkAmpParentPlan(ctx context.Context, plan tfsdk.Plan) diag.Diagnostics {
 }
 
 // checkAmpByocAccountPlan refuses, at plan time, a new branch or endpoint without environment_id
-// on an account for BYOC clusters. Without it the cluster is looked for among the account's shared
-// clusters, which such an account is refused, so the apply would fail with only a 403. An
-// account's shared clusters are listed once per new resource; any other error of that listing is
-// left to the apply, which reports it in full.
+// whose account is refused the listing of its shared clusters, as an account for BYOC clusters is.
+// The apply would fail on the same 403, with the same hint (see ampChildScope); this gives it
+// before anything is applied. A 403 has other causes too, so the error is a hint and carries the
+// service's message. The listing runs each time a new resource is planned, which Terraform does at
+// plan and again at apply; any other error of it is left to the apply, which reports it in full.
 func checkAmpByocAccountPlan(ctx context.Context, p provider, req resource.ModifyPlanRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if !p.configured || !req.State.Raw.IsNull() {
@@ -96,8 +97,9 @@ func checkAmpByocAccountPlan(ctx context.Context, p provider, req resource.Modif
 	var apiErr *ycpError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
 		diags.AddAttributeError(path.Root("environment_id"), "Missing environment_id",
-			"This account runs BYOC clusters only, so a branch or endpoint needs the environment_id and storage_pool "+
-				"of its cluster, as set on its ybm_amp_byoc_cluster.")
+			fmt.Sprintf("Without environment_id the cluster is looked for among the account's shared clusters, and "+
+				"listing them was refused: %v. If the cluster is in a BYOC environment, as one created with "+
+				"ybm_amp_byoc_cluster, set environment_id and storage_pool to the cluster's.", err))
 	}
 	return diags
 }
@@ -257,7 +259,7 @@ func optionalString(v types.String) types.String {
 func (r *resourceAmpBranch) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	attributes := ampParentAttributes(ampBranchFixed)
 	branchName := ampNameAttribute("The name of the branch. The default branch, main, is created with the cluster and cannot be managed here; " +
-		"set its settings with the cluster's branch_pg_settings and branch_extensions. " + ampBranchFixed)
+		"set its settings with the cluster's main_branch.pg_settings and main_branch.extensions. " + ampBranchFixed)
 	branchName.Validators = append(branchName.Validators, stringvalidator.NoneOf(ampDefaultBranch))
 	attributes["branch_name"] = branchName
 	attributes["parent_branch"] = schema.StringAttribute{

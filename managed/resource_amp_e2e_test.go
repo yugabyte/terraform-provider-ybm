@@ -936,7 +936,8 @@ func TestAmpChildOfAByocClusterNeedsItsEnvironment(t *testing.T) {
 		"ybm_amp_endpoint": {"cluster_name": "orders", "endpoint_name": "replica"},
 	} {
 		p := h.plan(name, tftypes.NewValue(h.resourceType(name), nil), config)
-		if !strings.Contains(diagText(p.diags), "Missing environment_id") || !strings.Contains(diagText(p.diags), "runs BYOC clusters only") {
+		if !strings.Contains(diagText(p.diags), "Missing environment_id") || !strings.Contains(diagText(p.diags), "HTTP 403: Operation is not available for this account") ||
+			!strings.Contains(diagText(p.diags), "set environment_id and storage_pool") {
 			t.Errorf("%s without environment_id on a BYOC account: plan %s", name, diagText(p.diags))
 		}
 		for _, d := range p.diags {

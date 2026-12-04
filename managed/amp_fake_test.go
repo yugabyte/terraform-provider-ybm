@@ -834,9 +834,31 @@ func (h *tfHarness) requireConsistent(name string, planned, state tftypes.Value)
 	_ = planned.As(&plannedAttrs)
 	_ = state.As(&stateAttrs)
 	for k, v := range plannedAttrs {
-		if v.IsFullyKnown() && !v.Equal(stateAttrs[k]) {
-			h.t.Errorf("%s: inconsistent result after apply: %s was planned as %v but is %v", name, k, v, stateAttrs[k])
+		h.requireConsistentValue(name, k, v, stateAttrs[k])
+	}
+}
+
+// requireConsistentValue checks one planned value against the new state, and the attributes of a
+// nested object one by one, since an object with an unknown attribute, such as a computed state,
+// is not fully known as a whole.
+func (h *tfHarness) requireConsistentValue(name, at string, planned, state tftypes.Value) {
+	h.t.Helper()
+	if planned.IsFullyKnown() {
+		if !planned.Equal(state) {
+			h.t.Errorf("%s: inconsistent result after apply: %s was planned as %v but is %v", name, at, planned, state)
 		}
+		return
+	}
+	if !planned.IsKnown() || planned.IsNull() || !planned.Type().Is(tftypes.Object{}) {
+		return
+	}
+	var plannedAttrs, stateAttrs map[string]tftypes.Value
+	_ = planned.As(&plannedAttrs)
+	if !state.IsNull() && state.IsKnown() {
+		_ = state.As(&stateAttrs)
+	}
+	for k, v := range plannedAttrs {
+		h.requireConsistentValue(name, at+"."+k, v, stateAttrs[k])
 	}
 }
 

@@ -273,8 +273,8 @@ func ampClusterAttributes() map[string]schema.Attribute {
 			Computed:    true,
 		},
 		"main_branch": schema.SingleNestedAttribute{
-			Description: "The main branch, which the cluster is created with. Removing this attribute stops managing its pg_settings " +
-				"and extensions, as removing them one by one does.",
+			Description: "The main branch, which the cluster is created with. Removing this attribute clears its pg_settings and " +
+				"stops managing its extensions, which the branch keeps, as removing them one by one does.",
 			Optional: true,
 			Computed: true,
 			Attributes: map[string]schema.Attribute{
