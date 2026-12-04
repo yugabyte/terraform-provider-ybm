@@ -74,6 +74,36 @@ func checkAmpParentPlan(ctx context.Context, plan tfsdk.Plan) diag.Diagnostics {
 	return diags
 }
 
+// checkAmpByocAccountPlan refuses, at plan time, a new branch or endpoint without environment_id
+// whose account is refused the listing of its shared clusters, as an account for BYOC clusters is.
+// The apply would fail on the same 403, with the same hint (see ampChildScope); this gives it
+// before anything is applied. A 403 has other causes too, so the error is a hint and carries the
+// service's message. The listing runs each time a new resource is planned, which Terraform does at
+// plan and again at apply; any other error of it is left to the apply, which reports it in full.
+func checkAmpByocAccountPlan(ctx context.Context, p provider, req resource.ModifyPlanRequest) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if !p.configured || !req.State.Raw.IsNull() {
+		return diags
+	}
+	var environmentId types.String
+	if req.Config.GetAttribute(ctx, path.Root("environment_id"), &environmentId).HasError() || !environmentId.IsNull() {
+		return diags
+	}
+	accountId, ok, _ := getAccountId(ctx, p.client)
+	if !ok {
+		return diags
+	}
+	_, err := listAmpManagedResources(ctx, p.client, accountId)
+	var apiErr *ycpError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+		diags.AddAttributeError(path.Root("environment_id"), "Missing environment_id",
+			fmt.Sprintf("Without environment_id the cluster is looked for among the account's shared clusters, and "+
+				"listing them was refused: %v. If the cluster is in a BYOC environment, as one created with "+
+				"ybm_amp_byoc_cluster, set environment_id and storage_pool to the cluster's.", err))
+	}
+	return diags
+}
+
 // ampClusterID returns the ID the agent reported for a cluster, or "" before it has.
 func ampClusterID(snap []ampEnvironmentResources, pool, clusterName string) string {
 	return ampObservedID(snap, ampKindCluster, ampClusterName(pool, clusterName))
@@ -229,7 +259,7 @@ func optionalString(v types.String) types.String {
 func (r *resourceAmpBranch) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	attributes := ampParentAttributes(ampBranchFixed)
 	branchName := ampNameAttribute("The name of the branch. The default branch, main, is created with the cluster and cannot be managed here; " +
-		"set its settings with the cluster's branch_pg_settings and branch_extensions. " + ampBranchFixed)
+		"set its settings with the cluster's main_branch.pg_settings and main_branch.extensions. " + ampBranchFixed)
 	branchName.Validators = append(branchName.Validators, stringvalidator.NoneOf(ampDefaultBranch))
 	attributes["branch_name"] = branchName
 	attributes["parent_branch"] = schema.StringAttribute{
@@ -293,13 +323,14 @@ func (r resourceAmpBranch) ModifyPlan(ctx context.Context, req resource.ModifyPl
 		return
 	}
 	resp.Diagnostics.Append(checkAmpParentPlan(ctx, req.Plan)...)
+	resp.Diagnostics.Append(checkAmpByocAccountPlan(ctx, r.p, req)...)
 	resp.Diagnostics.Append(ampRefuseReplacement(ctx, req, "branch", "data, endpoints or forks", ampBranchFixedAttributes)...)
 	var ttl types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("ttl"), &ttl)...)
 	if known(ttl.IsNull(), ttl.IsUnknown()) {
 		resp.Diagnostics.AddAttributeError(path.Root("ttl"), "Not supported yet", "Branches cannot expire yet. Remove ttl.")
 	}
-	resp.Diagnostics.Append(checkExtensionsKept(ctx, req, "extensions")...)
+	resp.Diagnostics.Append(checkExtensionsKept(ctx, req.Plan, req.State, path.Root("extensions"))...)
 }
 
 // ampObservedID returns the AMP ID of a resource the agent has reported.
