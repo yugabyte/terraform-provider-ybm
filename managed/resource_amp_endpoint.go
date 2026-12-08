@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -348,11 +349,23 @@ func resourceAmpEndpointRead(ctx context.Context, scope ampScope, prior AmpEndpo
 	return endpoint, true, nil
 }
 
+// ampEndpointImportedKey marks, in private state, an endpoint that was imported and not read yet.
+// A read follows allowed_cidrs and pg_settings only when they are in state, so that a
+// configuration that leaves them out does not see the endpoint's values as drift. An imported
+// endpoint has nothing in state yet, so its first read takes them from the endpoint.
+const ampEndpointImportedKey = "imported"
+
 func (r resourceAmpEndpoint) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state AmpEndpoint
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	imported, diags := req.Private.GetKey(ctx, ampEndpointImportedKey)
+	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	if len(imported) > 0 {
+		state.AllowedCidrs = []types.String{}
+		state.PgSettings = types.MapValueMust(types.StringType, map[string]attr.Value{})
 	}
 	accountId := state.AccountID.ValueString()
 	if accountId == "" {
@@ -374,6 +387,16 @@ func (r resourceAmpEndpoint) Read(ctx context.Context, req resource.ReadRequest,
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to read the state of endpoint "+state.EndpointName.ValueString(), err.Error())
 		return
+	}
+	if len(imported) > 0 {
+		// None set is the same as not configured, so leave them out of state.
+		if len(endpoint.AllowedCidrs) == 0 {
+			endpoint.AllowedCidrs = nil
+		}
+		if len(endpoint.PgSettings.Elements()) == 0 {
+			endpoint.PgSettings = types.MapNull(types.StringType)
+		}
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, ampEndpointImportedKey, nil)...)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &endpoint)...)
 }
@@ -462,4 +485,5 @@ func (r resourceAmpEndpoint) ImportState(ctx context.Context, req resource.Impor
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("cluster_name"), parts[0])...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("branch_name"), parts[1])...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("endpoint_name"), parts[2])...)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, ampEndpointImportedKey, []byte("true"))...)
 }

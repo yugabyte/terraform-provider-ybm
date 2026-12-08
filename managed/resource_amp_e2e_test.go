@@ -1530,3 +1530,41 @@ func TestAeonPgCreateFailsWhenTheClusterDisappears(t *testing.T) {
 		}
 	}
 }
+
+// An imported endpoint takes allowed_cidrs and pg_settings from the endpoint, so the configuration
+// it was created with plans no changes. Later reads follow the state as before.
+func TestAmpEndpointImportReadsCidrsAndSettings(t *testing.T) {
+	h := newTfHarness(t)
+	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1"})
+	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
+		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+	})
+	config := map[string]interface{}{
+		"cluster_name": "orders", "endpoint_name": "replica", "connectivity_mode": "nlb_external",
+		"allowed_cidrs": []string{"10.0.0.0/32", "49.36.48.170/32"},
+		"pg_settings":   map[string]string{"statement_timeout": "60s"},
+	}
+	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, config)
+
+	imported := h.importState("ybm_amp_endpoint", "orders/main/replica")
+	if got := attrStrings(t, imported, "allowed_cidrs"); fmt.Sprint(got) != "[10.0.0.0/32 49.36.48.170/32]" {
+		t.Errorf("imported allowed_cidrs = %v", got)
+	}
+	if got := attrStringMap(t, imported, "pg_settings"); fmt.Sprint(got) != "map[statement_timeout:60s]" {
+		t.Errorf("imported pg_settings = %v", got)
+	}
+	if strings.Contains(string(h.privateOf(imported)), ampEndpointImportedKey) {
+		t.Errorf("the import mark is kept after the first read: %s", h.privateOf(imported))
+	}
+	requirePlanNoop(t, h, "ybm_amp_endpoint", imported, config)
+	requirePlanNoop(t, h, "ybm_amp_endpoint", h.read("ybm_amp_endpoint", imported), config)
+
+	// An endpoint with neither imports with neither, like a configuration that sets neither.
+	bare := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "bare"}
+	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, bare)
+	imported = h.importState("ybm_amp_endpoint", "orders/main/bare")
+	if got, settings := attrStrings(t, imported, "allowed_cidrs"), attrStringMap(t, imported, "pg_settings"); got != nil || settings != nil {
+		t.Errorf("imported allowed_cidrs = %v, pg_settings = %v", got, settings)
+	}
+	requirePlanNoop(t, h, "ybm_amp_endpoint", imported, bare)
+}
