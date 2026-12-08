@@ -176,6 +176,11 @@ func (r resourceAmpCluster) Read(ctx context.Context, req resource.ReadRequest, 
 		}
 	}
 
+	// Until its first apply, an imported cluster takes main's settings and all its extensions from AMP.
+	imported := ampImported(ctx, req.Private)
+	if imported {
+		state.BranchPgSettings, state.BranchExtensions = ampEmptyMap(), ampAllExtensions
+	}
 	cluster, found, err := resourceAmpClusterRead(ctx, newAmpScope(r.p.client, accountId, "", ""), state.ClusterName.ValueString(), state)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to read the state of cluster "+state.ClusterName.ValueString(), err.Error())
@@ -185,6 +190,9 @@ func (r resourceAmpCluster) Read(ctx context.Context, req resource.ReadRequest, 
 		tflog.Warn(ctx, "Cluster "+state.ClusterName.ValueString()+" no longer exists; removing it from state")
 		resp.State.RemoveResource(ctx)
 		return
+	}
+	if imported {
+		cluster.BranchPgSettings, cluster.BranchExtensions = ampImportedMap(cluster.BranchPgSettings), ampImportedStrings(cluster.BranchExtensions)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &cluster)...)
 }
@@ -214,6 +222,7 @@ func (r resourceAmpCluster) Update(ctx context.Context, req resource.UpdateReque
 		resp.Diagnostics.AddError("Unable to read the state of cluster "+clusterName, err.Error())
 		return
 	}
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, ampImportedKey, nil)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &cluster)...)
 }
 
@@ -235,4 +244,5 @@ func (r resourceAmpCluster) Delete(ctx context.Context, req resource.DeleteReque
 // ImportState imports a cluster by its name.
 func (r resourceAmpCluster) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("cluster_name"), req, resp)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, ampImportedKey, []byte("true"))...)
 }

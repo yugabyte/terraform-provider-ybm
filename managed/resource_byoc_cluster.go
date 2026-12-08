@@ -344,6 +344,11 @@ func (r resourceByocCluster) Read(ctx context.Context, req resource.ReadRequest,
 	}
 
 	scope := newAmpScope(r.p.client, accountId, state.EnvironmentID.ValueString(), state.StoragePool.ValueString())
+	// Until its first apply, an imported cluster takes main's settings and all its extensions from AMP.
+	imported := ampImported(ctx, req.Private)
+	if imported {
+		state.BranchPgSettings, state.BranchExtensions = ampEmptyMap(), ampAllExtensions
+	}
 	cluster, found, err := resourceByocClusterRead(ctx, scope, state.ClusterName.ValueString(), state)
 	if isYcpNotFound(err) || (err == nil && !found) {
 		tflog.Warn(ctx, "Cluster "+state.ClusterName.ValueString()+" no longer exists; removing it from state")
@@ -353,6 +358,9 @@ func (r resourceByocCluster) Read(ctx context.Context, req resource.ReadRequest,
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to read the state of cluster "+state.ClusterName.ValueString(), err.Error())
 		return
+	}
+	if imported {
+		cluster.BranchPgSettings, cluster.BranchExtensions = ampImportedMap(cluster.BranchPgSettings), ampImportedStrings(cluster.BranchExtensions)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &cluster)...)
 }
@@ -387,6 +395,7 @@ func (r resourceByocCluster) Update(ctx context.Context, req resource.UpdateRequ
 		resp.Diagnostics.AddError("Unable to read the state of cluster "+clusterName, err.Error())
 		return
 	}
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, ampImportedKey, nil)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &cluster)...)
 }
 
@@ -417,4 +426,5 @@ func (r resourceByocCluster) ImportState(ctx context.Context, req resource.Impor
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("environment_id"), parts[0])...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("storage_pool"), parts[1])...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("cluster_name"), parts[2])...)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, ampImportedKey, []byte("true"))...)
 }

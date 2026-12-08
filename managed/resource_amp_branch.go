@@ -485,6 +485,11 @@ func (r resourceAmpBranch) Read(ctx context.Context, req resource.ReadRequest, r
 		}
 	}
 	scope := newAmpScope(r.p.client, accountId, state.EnvironmentID.ValueString(), state.StoragePool.ValueString())
+	// Until its first apply, an imported branch takes its settings and all its extensions from AMP.
+	imported := ampImported(ctx, req.Private)
+	if imported {
+		state.PgSettings, state.Extensions = ampEmptyMap(), ampAllExtensions
+	}
 	branch, found, err := resourceAmpBranchRead(ctx, scope, state.ClusterName.ValueString(), state.BranchName.ValueString(), state)
 	if isYcpNotFound(err) || (err == nil && !found) {
 		tflog.Warn(ctx, "Branch "+state.BranchName.ValueString()+" no longer exists; removing it from state")
@@ -494,6 +499,9 @@ func (r resourceAmpBranch) Read(ctx context.Context, req resource.ReadRequest, r
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to read the state of branch "+state.BranchName.ValueString(), err.Error())
 		return
+	}
+	if imported {
+		branch.PgSettings, branch.Extensions = ampImportedMap(branch.PgSettings), ampImportedStrings(branch.Extensions)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &branch)...)
 }
@@ -542,6 +550,7 @@ func (r resourceAmpBranch) Update(ctx context.Context, req resource.UpdateReques
 		resp.Diagnostics.AddError("Unable to read the state of branch "+branchName, err.Error())
 		return
 	}
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, ampImportedKey, nil)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &branch)...)
 }
 
@@ -621,4 +630,5 @@ func (r resourceAmpBranch) ImportState(ctx context.Context, req resource.ImportS
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("cluster_name"), parts[0])...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("branch_name"), parts[1])...)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, ampImportedKey, []byte("true"))...)
 }
