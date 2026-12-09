@@ -27,10 +27,6 @@ import (
 
 const byocEnvironmentDeregistered = "DEREGISTERED"
 
-// byocEnvironmentImported is the private state key an import sets: it knows only the ID, so the
-// next apply may record any name that derives it.
-const byocEnvironmentImported = "imported"
-
 func (r *resourceByocEnvironment) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: `The resource to register a BYOC (bring your own cloud) environment for PostgreSQL clusters. ` +
@@ -56,9 +52,9 @@ func (r *resourceByocEnvironment) Schema(_ context.Context, _ resource.SchemaReq
 			},
 			"name": schema.StringAttribute{
 				Description: "The name of the environment, 3 to 60 characters. Its environment_id is derived from it: lowercased, " +
-					"with spaces, underscores and slashes turned into hyphens. A registered environment keeps its name, so a change " +
-					"that derives the same ID, such as the case, is refused, and any other change forces a new environment. " +
-					"An import records the ID as the name, and the next apply may record any name that derives it.",
+					"with spaces, underscores and slashes turned into hyphens. YCP keeps only that ID, so a change that derives the same " +
+					"ID, such as the case, is only recorded, and any other change forces a new environment. An import records the " +
+					"ID as the name.",
 				Required:   true,
 				Validators: []validator.String{stringvalidator.LengthBetween(3, 60)},
 			},
@@ -123,8 +119,10 @@ func byocEnvironmentID(name string) string {
 }
 
 // ModifyPlan replaces the environment only for a name that derives another ID, since a
-// replacement revokes the agent's key and the old name stays claimed. For the same environment it
-// refuses another name or placement, which YCP has no update for (see refuseByocEnvironmentEdits).
+// replacement revokes the agent's key and the old name stays claimed. YCP keeps only the ID, so
+// another name that derives the same one, such as another case, is recorded in place with a
+// warning. Another placement, which YCP has no update for, is refused (see
+// refuseByocEnvironmentEdits).
 func (r resourceByocEnvironment) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
@@ -140,24 +138,21 @@ func (r resourceByocEnvironment) ModifyPlan(ctx context.Context, req resource.Mo
 		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("name"))
 		return
 	}
-	imported, diags := req.Private.GetKey(ctx, byocEnvironmentImported)
-	resp.Diagnostics.Append(diags...)
-	refuseByocEnvironmentEdits(&resp.Diagnostics, state, plan, imported != nil)
+	if known(state.Name.IsNull(), state.Name.IsUnknown()) && !plan.Name.Equal(state.Name) {
+		resp.Diagnostics.AddAttributeWarning(path.Root("name"), "Only the recorded name changes",
+			fmt.Sprintf("%q and %q both derive the environment ID %s, which is all YCP keeps of the name. "+
+				"This apply only records %q in the state; the environment is not changed.",
+				state.Name.ValueString(), plan.Name.ValueString(), state.EnvironmentID.ValueString(), plan.Name.ValueString()))
+	}
+	refuseByocEnvironmentEdits(&resp.Diagnostics, state, plan)
 }
 
-// refuseByocEnvironmentEdits adds an error for a name or placement that differs from what the
-// registered environment has. YCP takes both only at registration: it keeps just the ID derived
-// from the name, and has no update for the placement. After an import, which knows only the ID,
-// any name may be recorded; ModifyPlan has already replaced the environment for one that derives
-// another ID, or one that is unknown. An unknown placement is left for Update to check.
-func refuseByocEnvironmentEdits(diags *diag.Diagnostics, state, plan ByocEnvironment, imported bool) {
+// refuseByocEnvironmentEdits adds an error for a placement that differs from the registered
+// environment's: YCP takes it only at registration and has no update for it. An unknown placement
+// is left for Update to check. The name needs no check here: ModifyPlan has already replaced the
+// environment for one that derives another ID, or one that is unknown.
+func refuseByocEnvironmentEdits(diags *diag.Diagnostics, state, plan ByocEnvironment) {
 	environmentId := state.EnvironmentID.ValueString()
-	if !imported && known(state.Name.IsNull(), state.Name.IsUnknown()) && known(plan.Name.IsNull(), plan.Name.IsUnknown()) &&
-		!plan.Name.Equal(state.Name) {
-		diags.AddAttributeError(path.Root("name"), "Name cannot be changed",
-			fmt.Sprintf("Environment %s is registered as %q, and the name of a registered environment cannot be changed, "+
-				"not even its case. Set name to %q.", environmentId, state.Name.ValueString(), state.Name.ValueString()))
-	}
 	if known(state.Placement.IsNull(), state.Placement.IsUnknown()) && known(plan.Placement.IsNull(), plan.Placement.IsUnknown()) &&
 		!plan.Placement.Equal(state.Placement) {
 		diags.AddAttributeError(path.Root("placement"), "Placement cannot be changed",
@@ -307,7 +302,7 @@ func (r resourceByocEnvironment) Read(ctx context.Context, req resource.ReadRequ
 	resp.Diagnostics.Append(resp.State.Set(ctx, &newState)...)
 }
 
-// Update records the name after an import and refreshes the computed attributes. It refuses a
+// Update records the name and refreshes the computed attributes. It refuses a
 // placement that was unknown at plan time and differs from the environment's; an unknown name
 // replaces the environment instead (see ModifyPlan).
 func (r resourceByocEnvironment) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -317,9 +312,7 @@ func (r resourceByocEnvironment) Update(ctx context.Context, req resource.Update
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	imported, diags := req.Private.GetKey(ctx, byocEnvironmentImported)
-	resp.Diagnostics.Append(diags...)
-	refuseByocEnvironmentEdits(&resp.Diagnostics, state, plan, imported != nil)
+	refuseByocEnvironmentEdits(&resp.Diagnostics, state, plan)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -333,8 +326,6 @@ func (r resourceByocEnvironment) Update(ctx context.Context, req resource.Update
 		newState.Placement = plan.Placement
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &newState)...)
-	// The name is recorded now, and kept from here on.
-	resp.Diagnostics.Append(resp.Private.SetKey(ctx, byocEnvironmentImported, nil)...)
 }
 
 func (r resourceByocEnvironment) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -352,9 +343,7 @@ func (r resourceByocEnvironment) Delete(ctx context.Context, req resource.Delete
 	resp.State.RemoveResource(ctx)
 }
 
-// ImportState imports an environment by its ID, and marks it so that the next apply may record
-// any name that derives the ID.
+// ImportState imports an environment by its ID, which Read also records as the name.
 func (r resourceByocEnvironment) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("environment_id"), req, resp)
-	resp.Diagnostics.Append(resp.Private.SetKey(ctx, byocEnvironmentImported, []byte("true"))...)
 }

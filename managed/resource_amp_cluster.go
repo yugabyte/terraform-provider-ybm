@@ -60,9 +60,10 @@ type resourceAmpCluster struct {
 func ampClusterConfigFromPlan(plan AmpCluster, prior *AmpCluster) ampClusterConfig {
 	priorPg := types.MapNull(types.StringType)
 	if prior != nil {
-		priorPg = prior.BranchPgSettings
+		priorPg = ampMainBranchOf(prior.MainBranch).PgSettings
 	}
-	return newAmpClusterConfig(plan.PgVersion, plan.Engine, plan.BranchPgSettings, plan.BranchExtensions, priorPg)
+	main := ampMainBranchOf(plan.MainBranch)
+	return newAmpClusterConfig(plan.PgVersion, plan.Engine, main.PgSettings, main.Extensions, priorPg)
 }
 
 func (r resourceAmpCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -142,19 +143,16 @@ func resourceAmpClusterRead(ctx context.Context, scope ampScope, clusterName str
 		return cluster, true, err
 	}
 	cluster = AmpCluster{
-		AccountID:        types.StringValue(scope.accountId),
-		ClusterName:      types.StringValue(clusterName),
-		Region:           types.StringValue(env.Region),
-		PgVersion:        tfInt64(status.Config.PgVersion),
-		Engine:           tfString(status.Config.Engine),
-		BranchPgSettings: mapToTf(derefMap(status.Config.BranchPgSettings), prior.BranchPgSettings),
-		BranchExtensions: stringsToTf(ampKeptExtensions(status.Config.BranchExtensions, prior.BranchExtensions), prior.BranchExtensions),
-		BranchID:         tfString(status.BranchID),
-		BranchState:      tfString(status.BranchState),
-		ForceDestroy:     prior.ForceDestroy,
-		ClusterID:        tfString(status.ClusterID),
-		EnvironmentID:    tfString(env.EnvironmentID),
-		State:            tfString(status.State),
+		AccountID:     types.StringValue(scope.accountId),
+		ClusterName:   types.StringValue(clusterName),
+		Region:        types.StringValue(env.Region),
+		PgVersion:     tfInt64(status.Config.PgVersion),
+		Engine:        tfString(status.Config.Engine),
+		MainBranch:    ampMainBranchToTf(status, prior.MainBranch),
+		ForceDestroy:  prior.ForceDestroy,
+		ClusterID:     tfString(status.ClusterID),
+		EnvironmentID: tfString(env.EnvironmentID),
+		State:         tfString(status.State),
 	}
 	return cluster, true, nil
 }
@@ -179,7 +177,7 @@ func (r resourceAmpCluster) Read(ctx context.Context, req resource.ReadRequest, 
 	// Until its first apply, an imported cluster takes main's settings and all its extensions from AMP.
 	imported := ampImported(ctx, req.Private)
 	if imported {
-		state.BranchPgSettings, state.BranchExtensions = ampEmptyMap(), ampAllExtensions
+		state.MainBranch = ampImportedMainBranch()
 	}
 	cluster, found, err := resourceAmpClusterRead(ctx, newAmpScope(r.p.client, accountId, "", ""), state.ClusterName.ValueString(), state)
 	if err != nil {
@@ -192,7 +190,7 @@ func (r resourceAmpCluster) Read(ctx context.Context, req resource.ReadRequest, 
 		return
 	}
 	if imported {
-		cluster.BranchPgSettings, cluster.BranchExtensions = ampImportedMap(cluster.BranchPgSettings), ampImportedStrings(cluster.BranchExtensions)
+		cluster.MainBranch = ampImportedMainBranchOf(cluster.MainBranch)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &cluster)...)
 }

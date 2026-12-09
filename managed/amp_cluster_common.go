@@ -26,7 +26,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
@@ -127,7 +129,8 @@ func (ampCIDRValidator) ValidateString(_ context.Context, req validator.StringRe
 
 func ampExtensionsAttribute(description string) schema.Attribute {
 	return schema.SetAttribute{
-		Description: description + " Extensions can be added in place but not removed.",
+		Description: description + " Extensions can be added in place but not removed. Leaving it unset stops managing them, " +
+			"and the branch keeps them.",
 		ElementType: types.StringType,
 		Optional:    true,
 	}
@@ -269,17 +272,25 @@ func ampClusterAttributes() map[string]schema.Attribute {
 			Description: "The state the cluster last reported, such as ready or provisioning.",
 			Computed:    true,
 		},
-		"branch_pg_settings": ampPgSettingsAttribute(
-			"PostgreSQL settings of the main branch, such as work_mem. They apply to every endpoint on main; an endpoint's own pg_settings override them."),
-		"branch_extensions": ampExtensionsAttribute("Extensions to install in the main branch. A branch forked from main starts with them."),
-		"branch_id": schema.StringAttribute{
-			Description:   "The ID of the main branch.",
-			Computed:      true,
-			PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
-		},
-		"branch_state": schema.StringAttribute{
-			Description: "The state the main branch last reported.",
-			Computed:    true,
+		"main_branch": schema.SingleNestedAttribute{
+			Description: "The main branch, which the cluster is created with. Removing this attribute clears its pg_settings and " +
+				"stops managing its extensions, which the branch keeps, as removing them one by one does.",
+			Optional: true,
+			Computed: true,
+			Attributes: map[string]schema.Attribute{
+				"pg_settings": ampPgSettingsAttribute(
+					"PostgreSQL settings of the main branch, such as work_mem. They apply to every endpoint on main; an endpoint's own pg_settings override them."),
+				"extensions": ampExtensionsAttribute("Extensions to install in the main branch. A branch forked from main starts with them."),
+				"id": schema.StringAttribute{
+					Description:   "The ID of the main branch.",
+					Computed:      true,
+					PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
+				},
+				"state": schema.StringAttribute{
+					Description: "The state the main branch last reported.",
+					Computed:    true,
+				},
+			},
 		},
 		"force_destroy": ampForceDestroyAttribute(
 			"Whether destroying or replacing the cluster may also delete its endpoints and the branches other than main. " +
@@ -605,24 +616,25 @@ func ampPlanCheckFrom(ctx context.Context, req resource.ModifyPlanRequest, role 
 }
 
 // checkExtensionsKept returns an error for each extension the plan removes from a branch, which
-// AMP cannot do. An imported branch is not checked until its first apply: its state has every
+// AMP cannot do. An unset attribute removes none: Terraform stops managing the extensions, and the
+// branch keeps them. An imported branch is not checked until its first apply: its state has every
 // extension the branch has, including those it inherited or its engine added, which the
 // configuration need not list. An apply never removes them, as it declares the configured ones
 // together with those the branch has.
-func checkExtensionsKept(ctx context.Context, req resource.ModifyPlanRequest, attribute string) diag.Diagnostics {
+func checkExtensionsKept(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, private ampPrivate, attribute path.Path) diag.Diagnostics {
 	var diags diag.Diagnostics
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || ampImported(ctx, req.Private) {
+	if state.Raw.IsNull() || plan.Raw.IsNull() || ampImported(ctx, private) {
 		return diags
 	}
 	var planned, prior types.Set
-	diags.Append(req.Plan.GetAttribute(ctx, path.Root(attribute), &planned)...)
-	diags.Append(req.State.GetAttribute(ctx, path.Root(attribute), &prior)...)
-	if diags.HasError() || planned.IsUnknown() {
+	diags.Append(plan.GetAttribute(ctx, attribute, &planned)...)
+	diags.Append(state.GetAttribute(ctx, attribute, &prior)...)
+	if diags.HasError() || planned.IsUnknown() || planned.IsNull() {
 		return diags
 	}
 	for _, old := range prior.Elements() {
 		if !setContains(planned, old) {
-			diags.AddAttributeError(path.Root(attribute), "Extensions cannot be removed",
+			diags.AddAttributeError(attribute, "Extensions cannot be removed",
 				fmt.Sprintf("Extension %s cannot be removed from a branch; extensions can only be added.", old.(types.String).ValueString()))
 		}
 	}
@@ -642,7 +654,67 @@ func setContains(s types.Set, v attr.Value) bool {
 // placement names the attributes that say where this kind of cluster is created.
 func modifyAmpClusterPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, placement ...string) {
 	resp.Diagnostics.Append(ampRefuseReplacement(ctx, req, "cluster", "data, branches or endpoints", append(ampClusterFixedAttributes(), placement...))...)
-	resp.Diagnostics.Append(checkExtensionsKept(ctx, req, "branch_extensions")...)
+	resp.Diagnostics.Append(planAmpMainBranchRemoved(ctx, req, resp)...)
+	resp.Diagnostics.Append(checkExtensionsKept(ctx, resp.Plan, req.State, req.Private, path.Root("main_branch").AtName("extensions"))...)
+}
+
+// ampMainBranchAttrTypes are the attribute types of main_branch.
+var ampMainBranchAttrTypes = map[string]attr.Type{
+	"pg_settings": types.MapType{ElemType: types.StringType},
+	"extensions":  types.SetType{ElemType: types.StringType},
+	"id":          types.StringType,
+	"state":       types.StringType,
+}
+
+// ampMainBranchOf returns a cluster's main_branch. One that is null or not known yet manages
+// neither settings nor extensions.
+func ampMainBranchOf(o types.Object) AmpMainBranch {
+	b := AmpMainBranch{PgSettings: types.MapNull(types.StringType), ID: types.StringNull(), State: types.StringNull()}
+	if !known(o.IsNull(), o.IsUnknown()) {
+		return b
+	}
+	_ = o.As(context.Background(), &b, basetypes.ObjectAsOptions{})
+	return b
+}
+
+func (b AmpMainBranch) object() types.Object {
+	o, _ := types.ObjectValueFrom(context.Background(), ampMainBranchAttrTypes, b)
+	return o
+}
+
+// ampMainBranchToTf returns the main_branch to store: what the service has, of what Terraform
+// manages.
+func ampMainBranchToTf(status ampClusterStatus, prior types.Object) types.Object {
+	p := ampMainBranchOf(prior)
+	return AmpMainBranch{
+		PgSettings: mapToTf(derefMap(status.Config.BranchPgSettings), p.PgSettings),
+		Extensions: stringsToTf(ampKeptExtensions(status.Config.BranchExtensions, p.Extensions), p.Extensions),
+		ID:         tfString(status.BranchID),
+		State:      tfString(status.BranchState),
+	}.object()
+}
+
+// planAmpMainBranchRemoved plans a main_branch removed from the configuration as one that manages
+// neither settings nor extensions, as removing them one by one would. main_branch is computed, so
+// Terraform would otherwise plan the prior one and keep managing them.
+func planAmpMainBranchRemoved(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return diags
+	}
+	var configured, prior types.Object
+	diags.Append(req.Config.GetAttribute(ctx, path.Root("main_branch"), &configured)...)
+	diags.Append(req.State.GetAttribute(ctx, path.Root("main_branch"), &prior)...)
+	if diags.HasError() || !configured.IsNull() {
+		return diags
+	}
+	b := ampMainBranchOf(prior)
+	if b.PgSettings.IsNull() && b.Extensions == nil {
+		return diags
+	}
+	b.PgSettings, b.Extensions, b.State = types.MapNull(types.StringType), nil, types.StringUnknown()
+	diags.Append(resp.Plan.SetAttribute(ctx, path.Root("main_branch"), b.object())...)
+	return diags
 }
 
 // ampClusterFixedAttributes are the attributes of a cluster that cannot be changed in place, apart
@@ -1117,4 +1189,17 @@ func ampImportedStrings(values []types.String) []types.String {
 		return nil
 	}
 	return values
+}
+
+// ampImportedMainBranch is the prior main_branch of a read of an imported cluster: it takes main's
+// settings and all its extensions from AMP.
+func ampImportedMainBranch() types.Object {
+	return AmpMainBranch{PgSettings: ampEmptyMap(), Extensions: ampAllExtensions, ID: types.StringNull(), State: types.StringNull()}.object()
+}
+
+// ampImportedMainBranchOf leaves out of an imported cluster's main_branch what main does not have.
+func ampImportedMainBranchOf(o types.Object) types.Object {
+	b := ampMainBranchOf(o)
+	b.PgSettings, b.Extensions = ampImportedMap(b.PgSettings), ampImportedStrings(b.Extensions)
+	return b.object()
 }

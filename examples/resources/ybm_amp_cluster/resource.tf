@@ -8,10 +8,12 @@ resource "ybm_amp_cluster" "example" {
 
   # The main branch: PostgreSQL settings for every endpoint on it, and extensions,
   # which can be added in place but not removed
-  branch_pg_settings = {
-    max_connections = "200"
+  main_branch = {
+    pg_settings = {
+      max_connections = "200"
+    }
+    extensions = ["vector"]
   }
-  branch_extensions = ["vector"]
 }
 
 # The read-write endpoint on main, which sets the cluster's password
