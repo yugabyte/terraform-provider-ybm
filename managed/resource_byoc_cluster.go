@@ -244,9 +244,10 @@ func waitForActiveByocEnvironment(ctx context.Context, apiClient *openapiclient.
 func byocClusterConfigFromPlan(plan ByocCluster, prior *ByocCluster) ampClusterConfig {
 	priorPg := types.MapNull(types.StringType)
 	if prior != nil {
-		priorPg = prior.BranchPgSettings
+		priorPg = ampMainBranchOf(prior.MainBranch).PgSettings
 	}
-	return newAmpClusterConfig(plan.PgVersion, plan.Engine, plan.BranchPgSettings, plan.BranchExtensions, priorPg)
+	main := ampMainBranchOf(plan.MainBranch)
+	return newAmpClusterConfig(plan.PgVersion, plan.Engine, main.PgSettings, main.Extensions, priorPg)
 }
 
 func (r resourceByocCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -309,19 +310,16 @@ func resourceByocClusterRead(ctx context.Context, scope ampScope, clusterName st
 		return cluster, ok, err
 	}
 	cluster = ByocCluster{
-		AccountID:        types.StringValue(scope.accountId),
-		EnvironmentID:    types.StringValue(scope.environmentId),
-		StoragePool:      types.StringValue(scope.pool()),
-		ClusterName:      types.StringValue(clusterName),
-		PgVersion:        tfInt64(status.Config.PgVersion),
-		Engine:           tfString(status.Config.Engine),
-		BranchPgSettings: mapToTf(derefMap(status.Config.BranchPgSettings), prior.BranchPgSettings),
-		BranchExtensions: stringsToTf(ampKeptExtensions(status.Config.BranchExtensions, prior.BranchExtensions), prior.BranchExtensions),
-		BranchID:         tfString(status.BranchID),
-		BranchState:      tfString(status.BranchState),
-		ForceDestroy:     prior.ForceDestroy,
-		ClusterID:        tfString(status.ClusterID),
-		State:            tfString(status.State),
+		AccountID:     types.StringValue(scope.accountId),
+		EnvironmentID: types.StringValue(scope.environmentId),
+		StoragePool:   types.StringValue(scope.pool()),
+		ClusterName:   types.StringValue(clusterName),
+		PgVersion:     tfInt64(status.Config.PgVersion),
+		Engine:        tfString(status.Config.Engine),
+		MainBranch:    ampMainBranchToTf(status, prior.MainBranch),
+		ForceDestroy:  prior.ForceDestroy,
+		ClusterID:     tfString(status.ClusterID),
+		State:         tfString(status.State),
 	}
 	return cluster, true, nil
 }

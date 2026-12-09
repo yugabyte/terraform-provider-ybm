@@ -687,6 +687,7 @@ func tfValue(t *testing.T, typ tftypes.Type, v interface{}) tftypes.Value {
 }
 
 func tfObject(t *testing.T, typ tftypes.Type, attrs map[string]interface{}) tftypes.Value {
+	attrs = nestDotted(attrs)
 	obj := typ.(tftypes.Object)
 	vals := map[string]tftypes.Value{}
 	for name, at := range obj.AttributeTypes {
@@ -735,14 +736,33 @@ func (h *tfHarness) plan(name string, prior tftypes.Value, config map[string]int
 		_ = prior.As(&priorAttrs)
 		_ = cfg.As(&cfgAttrs)
 		computed := map[string]bool{}
+		nestedTypes := map[string]*tfprotov6.SchemaObject{}
 		for _, a := range h.schema(name).Block.Attributes {
 			computed[a.Name] = a.Computed
+			nestedTypes[a.Name] = a.NestedType
 		}
 		merged := map[string]tftypes.Value{}
 		for k, v := range cfgAttrs {
 			if v.IsNull() && computed[k] {
 				merged[k] = priorAttrs[k]
 				continue
+			}
+			// In a configured nested object too, a null computed attribute is the prior one.
+			if nt := nestedTypes[k]; nt != nil && !v.IsNull() && priorAttrs[k].IsKnown() && !priorAttrs[k].IsNull() {
+				var configured, priorInner map[string]tftypes.Value
+				_ = v.As(&configured)
+				_ = priorAttrs[k].As(&priorInner)
+				// As returns the object's own map, which the configuration still holds.
+				inner := map[string]tftypes.Value{}
+				for name, value := range configured {
+					inner[name] = value
+				}
+				for _, a := range nt.Attributes {
+					if inner[a.Name].IsNull() && a.Computed {
+						inner[a.Name] = priorInner[a.Name]
+					}
+				}
+				v = tftypes.NewValue(v.Type(), inner)
 			}
 			merged[k] = v
 		}
@@ -814,9 +834,31 @@ func (h *tfHarness) requireConsistent(name string, planned, state tftypes.Value)
 	_ = planned.As(&plannedAttrs)
 	_ = state.As(&stateAttrs)
 	for k, v := range plannedAttrs {
-		if v.IsFullyKnown() && !v.Equal(stateAttrs[k]) {
-			h.t.Errorf("%s: inconsistent result after apply: %s was planned as %v but is %v", name, k, v, stateAttrs[k])
+		h.requireConsistentValue(name, k, v, stateAttrs[k])
+	}
+}
+
+// requireConsistentValue checks one planned value against the new state, and the attributes of a
+// nested object one by one, since an object with an unknown attribute, such as a computed state,
+// is not fully known as a whole.
+func (h *tfHarness) requireConsistentValue(name, at string, planned, state tftypes.Value) {
+	h.t.Helper()
+	if planned.IsFullyKnown() {
+		if !planned.Equal(state) {
+			h.t.Errorf("%s: inconsistent result after apply: %s was planned as %v but is %v", name, at, planned, state)
 		}
+		return
+	}
+	if !planned.IsKnown() || planned.IsNull() || !planned.Type().Is(tftypes.Object{}) {
+		return
+	}
+	var plannedAttrs, stateAttrs map[string]tftypes.Value
+	_ = planned.As(&plannedAttrs)
+	if !state.IsNull() && state.IsKnown() {
+		_ = state.As(&stateAttrs)
+	}
+	for k, v := range plannedAttrs {
+		h.requireConsistentValue(name, at+"."+k, v, stateAttrs[k])
 	}
 }
 
@@ -857,11 +899,58 @@ func (h *tfHarness) importState(name, id string) tftypes.Value {
 	return h.read(name, imported)
 }
 
+// nestDotted turns a key such as "main_branch.extensions" into the attribute of a nested object.
+// A nested object whose attributes are all nil is nil, as a removed one is.
+func nestDotted(attrs map[string]interface{}) map[string]interface{} {
+	out := map[string]interface{}{}
+	nested := map[string]map[string]interface{}{}
+	for k, v := range attrs {
+		parent, child, ok := strings.Cut(k, ".")
+		if !ok {
+			out[k] = v
+			continue
+		}
+		if nested[parent] == nil {
+			nested[parent] = map[string]interface{}{}
+		}
+		nested[parent][child] = v
+	}
+	for parent, children := range nested {
+		set := false
+		for _, v := range children {
+			set = set || v != nil
+		}
+		if set {
+			out[parent] = children
+		}
+	}
+	return out
+}
+
+// attrsAt returns the attributes of the object that holds a possibly dotted attribute, and the
+// attribute's name in it.
+func attrsAt(state tftypes.Value, name string) (map[string]tftypes.Value, string) {
+	var attrs map[string]tftypes.Value
+	_ = state.As(&attrs)
+	for {
+		parent, child, ok := strings.Cut(name, ".")
+		if !ok {
+			return attrs, name
+		}
+		var inner map[string]tftypes.Value
+		if v, found := attrs[parent]; found && !v.IsNull() && v.IsKnown() {
+			_ = v.As(&inner)
+		}
+		attrs, name = inner, child
+	}
+}
+
 func attrString(t *testing.T, state tftypes.Value, name string) string {
 	var attrs map[string]tftypes.Value
 	if err := state.As(&attrs); err != nil {
 		t.Fatal(err)
 	}
+	attrs, name = attrsAt(state, name)
 	var s string
 	if attrs[name].IsNull() {
 		return ""
@@ -873,8 +962,7 @@ func attrString(t *testing.T, state tftypes.Value, name string) string {
 }
 
 func attrStringMap(t *testing.T, state tftypes.Value, name string) map[string]string {
-	var attrs map[string]tftypes.Value
-	_ = state.As(&attrs)
+	attrs, name := attrsAt(state, name)
 	if attrs[name].IsNull() {
 		return nil
 	}
@@ -890,8 +978,7 @@ func attrStringMap(t *testing.T, state tftypes.Value, name string) map[string]st
 }
 
 func attrStrings(t *testing.T, state tftypes.Value, name string) []string {
-	var attrs map[string]tftypes.Value
-	_ = state.As(&attrs)
+	attrs, name := attrsAt(state, name)
 	if attrs[name].IsNull() {
 		return nil
 	}
