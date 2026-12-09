@@ -355,6 +355,12 @@ func (r resourceAmpEndpoint) Read(ctx context.Context, req resource.ReadRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// An imported endpoint takes allowed_cidrs and pg_settings from the endpoint on its first read.
+	imported := ampImported(ctx, req.Private)
+	if imported {
+		state.AllowedCidrs = []types.String{}
+		state.PgSettings = ampEmptyMap()
+	}
 	accountId := state.AccountID.ValueString()
 	if accountId == "" {
 		var ok bool
@@ -375,6 +381,11 @@ func (r resourceAmpEndpoint) Read(ctx context.Context, req resource.ReadRequest,
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to read the state of endpoint "+state.EndpointName.ValueString(), err.Error())
 		return
+	}
+	if imported {
+		endpoint.AllowedCidrs = ampImportedStrings(endpoint.AllowedCidrs)
+		endpoint.PgSettings = ampImportedMap(endpoint.PgSettings)
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, ampImportedKey, nil)...)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &endpoint)...)
 }
@@ -463,4 +474,5 @@ func (r resourceAmpEndpoint) ImportState(ctx context.Context, req resource.Impor
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("cluster_name"), parts[0])...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("branch_name"), parts[1])...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("endpoint_name"), parts[2])...)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, ampImportedKey, []byte("true"))...)
 }

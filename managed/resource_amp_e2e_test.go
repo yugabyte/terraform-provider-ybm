@@ -1546,6 +1546,113 @@ func TestAeonPgCreateFailsWhenTheClusterDisappears(t *testing.T) {
 	}
 }
 
+// An imported endpoint takes allowed_cidrs and pg_settings from the endpoint, so the configuration
+// it was created with plans no changes. Later reads follow the state as before.
+func TestAmpEndpointImportReadsCidrsAndSettings(t *testing.T) {
+	h := newTfHarness(t)
+	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1"})
+	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
+		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+	})
+	config := map[string]interface{}{
+		"cluster_name": "orders", "endpoint_name": "replica", "connectivity_mode": "nlb_external",
+		"allowed_cidrs": []string{"10.0.0.0/32", "49.36.48.170/32"},
+		"pg_settings":   map[string]string{"statement_timeout": "60s"},
+	}
+	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, config)
+
+	imported := h.importState("ybm_amp_endpoint", "orders/main/replica")
+	if got := attrStrings(t, imported, "allowed_cidrs"); fmt.Sprint(got) != "[10.0.0.0/32 49.36.48.170/32]" {
+		t.Errorf("imported allowed_cidrs = %v", got)
+	}
+	if got := attrStringMap(t, imported, "pg_settings"); fmt.Sprint(got) != "map[statement_timeout:60s]" {
+		t.Errorf("imported pg_settings = %v", got)
+	}
+	if strings.Contains(string(h.privateOf(imported)), ampImportedKey) {
+		t.Errorf("the import mark is kept after the first read: %s", h.privateOf(imported))
+	}
+	requirePlanNoop(t, h, "ybm_amp_endpoint", imported, config)
+	requirePlanNoop(t, h, "ybm_amp_endpoint", h.read("ybm_amp_endpoint", imported), config)
+
+	// An endpoint with neither imports with neither, like a configuration that sets neither.
+	bare := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "bare"}
+	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, bare)
+	imported = h.importState("ybm_amp_endpoint", "orders/main/bare")
+	if got, settings := attrStrings(t, imported, "allowed_cidrs"), attrStringMap(t, imported, "pg_settings"); got != nil || settings != nil {
+		t.Errorf("imported allowed_cidrs = %v, pg_settings = %v", got, settings)
+	}
+	requirePlanNoop(t, h, "ybm_amp_endpoint", imported, bare)
+}
+
+// An imported cluster or branch takes its settings and extensions from AMP, so the configuration it
+// was created with plans no changes. Until its first apply, the plan does not refuse a configuration
+// that lists fewer extensions than the branch has, such as those a fork inherited: an apply keeps them.
+func TestAmpImportReadsSettingsAndExtensions(t *testing.T) {
+	h := newTfHarness(t)
+	clusterConfig := map[string]interface{}{"cluster_name": "orders", "region": "us-east-1",
+		"main_branch.pg_settings": map[string]string{"work_mem": "64MB"}, "main_branch.extensions": []string{"vector"}}
+	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, clusterConfig)
+	cluster := h.importState("ybm_amp_cluster", "orders")
+	if got := attrStringMap(t, cluster, "main_branch.pg_settings"); fmt.Sprint(got) != "map[work_mem:64MB]" {
+		t.Errorf("imported main_branch.pg_settings = %v", got)
+	}
+	if got := attrStrings(t, cluster, "main_branch.extensions"); fmt.Sprint(got) != "[vector]" {
+		t.Errorf("imported main_branch.extensions = %v", got)
+	}
+	requirePlanNoop(t, h, "ybm_amp_cluster", cluster, clusterConfig)
+
+	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
+		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+	})
+	branchConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "dev",
+		"pg_settings": map[string]string{"statement_timeout": "60s"}, "extensions": []string{"postgis", "vector"}}
+	mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, branchConfig)
+	branch := h.importState("ybm_amp_branch", "orders/dev")
+	if got := attrStringMap(t, branch, "pg_settings"); fmt.Sprint(got) != "map[statement_timeout:60s]" {
+		t.Errorf("imported pg_settings = %v", got)
+	}
+	if got := sorted(attrStrings(t, branch, "extensions")); fmt.Sprint(got) != "[postgis vector]" {
+		t.Errorf("imported extensions = %v", got)
+	}
+	requirePlanNoop(t, h, "ybm_amp_branch", branch, branchConfig)
+
+	// A fork that declares none of the extensions it inherited imports with them. Its
+	// configuration may still leave them out: the apply keeps them, and clears the import mark.
+	forkConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "feature", "parent_branch": "dev", "fork_point_lsn": "0/16B3748"}
+	mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, forkConfig)
+	fork := h.importState("ybm_amp_branch", "orders/feature")
+	if got := sorted(attrStrings(t, fork, "extensions")); fmt.Sprint(got) != "[postgis vector]" {
+		t.Errorf("imported extensions of the fork = %v", got)
+	}
+	withVector := withAttrs(forkConfig, map[string]interface{}{"extensions": []string{"vector"}})
+	if p := h.plan("ybm_amp_branch", fork, withVector); hasErrors(p.diags) {
+		t.Fatalf("plan of an imported fork: %s", diagText(p.diags))
+	}
+	fork = mustApply(t, h, "ybm_amp_branch", fork, withVector)
+	if strings.Contains(string(h.privateOf(fork)), ampImportedKey) {
+		t.Errorf("the import mark is kept after an apply: %s", h.privateOf(fork))
+	}
+	if got := sorted(attrStrings(t, fork, "extensions")); fmt.Sprint(got) != "[vector]" {
+		t.Errorf("extensions of the fork after the apply = %v", got)
+	}
+	if got := fmt.Sprint(managedSpec(t, h, "us-east-1", ampKindBranch, testAccountID+"/orders/feature")["extensions"]); got != "[postgis vector]" && got != "[vector postgis]" {
+		t.Errorf("the apply dropped extensions of the fork: %v", got)
+	}
+	requirePlanNoop(t, h, "ybm_amp_branch", h.read("ybm_amp_branch", fork), withVector)
+
+	// A BYOC cluster, imported by environment, pool and name.
+	h.fake.addByocEnv("acme", "READY")
+	mustApply(t, h, "ybm_amp_byoc_storage_pool", tftypes.Value{}, map[string]interface{}{"environment_id": "acme", "name": "payments"})
+	byocConfig := map[string]interface{}{"environment_id": "acme", "storage_pool": "payments", "cluster_name": "orders",
+		"main_branch.pg_settings": map[string]string{"work_mem": "64MB"}}
+	mustApply(t, h, "ybm_amp_byoc_cluster", tftypes.Value{}, byocConfig)
+	byoc := h.importState("ybm_amp_byoc_cluster", "acme/payments/orders")
+	if got := attrStringMap(t, byoc, "main_branch.pg_settings"); fmt.Sprint(got) != "map[work_mem:64MB]" {
+		t.Errorf("imported main_branch.pg_settings of the BYOC cluster = %v", got)
+	}
+	requirePlanNoop(t, h, "ybm_amp_byoc_cluster", byoc, byocConfig)
+}
+
 // main_branch is computed, so Terraform alone would keep the prior one when it is removed from the
 // configuration. Removing it stops managing the main branch's settings, as removing pg_settings
 // does, and a cluster that never set it plans no change.

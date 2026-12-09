@@ -617,10 +617,13 @@ func ampPlanCheckFrom(ctx context.Context, req resource.ModifyPlanRequest, role 
 
 // checkExtensionsKept returns an error for each extension the plan removes from a branch, which
 // AMP cannot do. An unset attribute removes none: Terraform stops managing the extensions, and the
-// branch keeps them.
-func checkExtensionsKept(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, attribute path.Path) diag.Diagnostics {
+// branch keeps them. An imported branch is not checked until its first apply: its state has every
+// extension the branch has, including those it inherited or its engine added, which the
+// configuration need not list. An apply never removes them, as it declares the configured ones
+// together with those the branch has.
+func checkExtensionsKept(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, private ampPrivate, attribute path.Path) diag.Diagnostics {
 	var diags diag.Diagnostics
-	if state.Raw.IsNull() || plan.Raw.IsNull() {
+	if state.Raw.IsNull() || plan.Raw.IsNull() || ampImported(ctx, private) {
 		return diags
 	}
 	var planned, prior types.Set
@@ -652,7 +655,7 @@ func setContains(s types.Set, v attr.Value) bool {
 func modifyAmpClusterPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, placement ...string) {
 	resp.Diagnostics.Append(ampRefuseReplacement(ctx, req, "cluster", "data, branches or endpoints", append(ampClusterFixedAttributes(), placement...))...)
 	resp.Diagnostics.Append(planAmpMainBranchRemoved(ctx, req, resp)...)
-	resp.Diagnostics.Append(checkExtensionsKept(ctx, resp.Plan, req.State, path.Root("main_branch").AtName("extensions"))...)
+	resp.Diagnostics.Append(checkExtensionsKept(ctx, resp.Plan, req.State, req.Private, path.Root("main_branch").AtName("extensions"))...)
 }
 
 // ampMainBranchAttrTypes are the attribute types of main_branch.
@@ -1077,6 +1080,9 @@ func ampWithExtensions(added, has []string) []string {
 // manages only those: the ones AMP added on its own are not in the configuration, and leaving
 // them out of the state keeps them out of the plan.
 func ampKeptExtensions(has []string, configured []types.String) []string {
+	if ampTakesAllExtensions(configured) {
+		return has
+	}
 	present := map[string]bool{}
 	for _, name := range has {
 		present[name] = true
@@ -1135,4 +1141,65 @@ func tfString(v string) types.String {
 		return types.StringNull()
 	}
 	return types.StringValue(v)
+}
+
+// ampImportedKey marks, in private state, an AMP resource that was imported. A read follows
+// settings and extensions only when they are in state, so that a configuration that leaves them
+// out does not see the service's values as drift. An imported resource has nothing in state yet,
+// so while it is marked, a read takes them from the service.
+const ampImportedKey = "imported"
+
+// ampPrivate is the private state of a request or response.
+type ampPrivate interface {
+	GetKey(ctx context.Context, key string) ([]byte, diag.Diagnostics)
+}
+
+func ampImported(ctx context.Context, private ampPrivate) bool {
+	if private == nil {
+		return false
+	}
+	value, _ := private.GetKey(ctx, ampImportedKey)
+	return len(value) > 0
+}
+
+// ampAllExtensions, as the prior extensions of a read, takes every extension the branch has.
+var ampAllExtensions = []types.String{types.StringUnknown()}
+
+func ampTakesAllExtensions(configured []types.String) bool {
+	return len(configured) == 1 && configured[0].IsUnknown()
+}
+
+// ampEmptyMap is a known map with no elements: as the prior value of a read, it takes the
+// service's values.
+func ampEmptyMap() types.Map {
+	return types.MapValueMust(types.StringType, map[string]attr.Value{})
+}
+
+// ampImportedMap and ampImportedStrings leave out of state what an imported resource does not
+// have, the same as a configuration that does not set it.
+func ampImportedMap(m types.Map) types.Map {
+	if m.IsNull() || m.IsUnknown() || len(m.Elements()) == 0 {
+		return types.MapNull(types.StringType)
+	}
+	return m
+}
+
+func ampImportedStrings(values []types.String) []types.String {
+	if len(values) == 0 {
+		return nil
+	}
+	return values
+}
+
+// ampImportedMainBranch is the prior main_branch of a read of an imported cluster: it takes main's
+// settings and all its extensions from AMP.
+func ampImportedMainBranch() types.Object {
+	return AmpMainBranch{PgSettings: ampEmptyMap(), Extensions: ampAllExtensions, ID: types.StringNull(), State: types.StringNull()}.object()
+}
+
+// ampImportedMainBranchOf leaves out of an imported cluster's main_branch what main does not have.
+func ampImportedMainBranchOf(o types.Object) types.Object {
+	b := ampMainBranchOf(o)
+	b.PgSettings, b.Extensions = ampImportedMap(b.PgSettings), ampImportedStrings(b.Extensions)
+	return b.object()
 }
