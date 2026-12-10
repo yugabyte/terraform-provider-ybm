@@ -1616,14 +1616,18 @@ func TestAmpImportReadsSettingsAndExtensions(t *testing.T) {
 	}
 	requirePlanNoop(t, h, "ybm_amp_branch", branch, branchConfig)
 
-	// A fork that declares none of the extensions it inherited imports with them. Its
-	// configuration may still leave them out: the apply keeps them, and clears the import mark.
+	// A fork that lists no extensions imports with none, not with those it inherited from its
+	// parent, so the plan after the import has no change for them.
 	forkConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "feature", "parent_branch": "dev", "fork_point_lsn": "0/16B3748"}
 	mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, forkConfig)
 	fork := h.importState("ybm_amp_branch", "orders/feature")
-	if got := sorted(attrStrings(t, fork, "extensions")); fmt.Sprint(got) != "[postgis vector]" {
-		t.Errorf("imported extensions of the fork = %v", got)
+	if got := attrStrings(t, fork, "extensions"); got != nil {
+		t.Errorf("imported extensions of a fork that lists none = %v, want unset", got)
 	}
+	requirePlanNoop(t, h, "ybm_amp_branch", fork, forkConfig)
+
+	// Listing extensions on it after the import manages them: the apply keeps all the fork's
+	// extensions and clears the import mark.
 	withVector := withAttrs(forkConfig, map[string]interface{}{"extensions": []string{"vector"}})
 	if p := h.plan("ybm_amp_branch", fork, withVector); hasErrors(p.diags) {
 		t.Fatalf("plan of an imported fork: %s", diagText(p.diags))
