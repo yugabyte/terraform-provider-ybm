@@ -35,7 +35,7 @@ resource "ybm_cluster" "single_region_cluster" {
     {
       region    = "us-west1"
       num_nodes = 3
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     }
   ]
@@ -85,7 +85,7 @@ resource "ybm_cluster" "single_region_cluster" {
     {
       region    = "us-west1"
       num_nodes = 3
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     }
   ]
@@ -131,19 +131,19 @@ resource "ybm_cluster" "multi_region_cluster" {
     {
       region    = "us-west1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region    = "asia-east1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region    = "europe-central2"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     }
   ]
@@ -243,31 +243,31 @@ resource "ybm_cluster" "multi_region_cluster" {
     {
       region    = "us-west1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region    = "asia-east1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region    = "europe-central2"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region    = "us-east1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region    = "us-west4"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     }
 
@@ -319,19 +319,19 @@ resource "ybm_cluster" "multi_region_cluster" {
     {
       region    = "us-west1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region    = "asia-east1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region    = "europe-central2"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     }
   ]
@@ -623,7 +623,7 @@ resource "ybm_cluster" "single_region_backup_replication" {
     {
       region    = "us-west1"
       num_nodes = 3
-      vpc_id    = "example-vpc-id"
+      vpc_id    = ybm_vpc.example-vpc.vpc_id
       num_cores = 2
     }
   ]
@@ -687,19 +687,19 @@ resource "ybm_cluster" "multi_region_sync_backup_replication" {
     {
       region    = "us-west1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id-1"
+      vpc_id    = ybm_vpc.example-vpc-1.vpc_id
       num_cores = 2
     },
     {
       region    = "us-central1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id-2"
+      vpc_id    = ybm_vpc.example-vpc-2.vpc_id
       num_cores = 2
     },
     {
       region    = "us-east1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id-3"
+      vpc_id    = ybm_vpc.example-vpc-3.vpc_id
       num_cores = 2
     }
   ]
@@ -764,19 +764,19 @@ resource "ybm_cluster" "geo_partitioned_backup_replication" {
     {
       region    = "us-west1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id-1"
+      vpc_id    = ybm_vpc.example-vpc-1.vpc_id
       num_cores = 2
     },
     {
       region    = "asia-east1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id-2"
+      vpc_id    = ybm_vpc.example-vpc-2.vpc_id
       num_cores = 2
     },
     {
       region    = "europe-central2"
       num_nodes = 1
-      vpc_id    = "example-vpc-id-3"
+      vpc_id    = ybm_vpc.example-vpc-3.vpc_id
       num_cores = 2
     }
   ]
@@ -852,7 +852,7 @@ resource "ybm_cluster" "cluster_with_backup_replication_disabled" {
     {
       region    = "us-west1"
       num_nodes = 3
-      vpc_id    = "example-vpc-id"
+      vpc_id    = ybm_vpc.example-vpc.vpc_id
       num_cores = 2
     }
   ]
@@ -897,7 +897,7 @@ resource "ybm_cluster" "cluster_with_backup_replication_enabled" {
     {
       region    = "us-west1"
       num_nodes = 3
-      vpc_id    = "example-vpc-id"
+      vpc_id    = ybm_vpc.example-vpc.vpc_id
       num_cores = 2
     }
   ]
@@ -945,7 +945,7 @@ resource "ybm_cluster" "cluster_without_backup_replication" {
     {
       region    = "us-west1"
       num_nodes = 3
-      vpc_id    = "example-vpc-id"
+      vpc_id    = ybm_vpc.example-vpc.vpc_id
       num_cores = 2
     }
   ]
@@ -970,6 +970,39 @@ resource "ybm_cluster" "cluster_without_backup_replication" {
     ycql_password = var.ycql_password
   }
 }
+```
+
+### Backup schedules
+
+A cluster has one backup schedule. To customize it, set these fields in `backup_schedules`:
+
+- `state` and `retention_period_in_days`: both are required when `backup_schedules` is set.
+- `cron_expression` or `time_interval_in_days`: how often to take a full backup. Set exactly one of them. Full backups must be 1 to 31 days apart.
+- `incremental_interval_in_mins`: optional, and works with either of the two. Incremental backups run at this interval between full backups. It must be at least 60 and shorter than the time between full backups. If you omit it, only full backups are taken.
+
+`cron_expression` is a five-field UNIX cron expression, evaluated in UTC:
+
+| Field        | Values                   |
+| ------------ | ------------------------ |
+| Minute       | 0-59                     |
+| Hour         | 0-23                     |
+| Day of month | 1-31                     |
+| Month        | 1-12                     |
+| Day of week  | 0-7 (0 and 7 are Sunday) |
+
+For example, `0 2 * * 0` runs every Sunday at 02:00 UTC, and `30 1 * * 1,4` runs every Monday and Thursday at 01:30 UTC.
+
+```terraform
+# Full backup every Sunday at 02:00 UTC, with an incremental backup every 4 hours in between
+backup_schedules = [
+  {
+    state                    = "ACTIVE"
+    retention_period_in_days = 14
+    cron_expression          = "0 2 * * 0"
+    #time_interval_in_days = 7 # Use in place of cron_expression to take a full backup every 7 days
+    incremental_interval_in_mins = 240 #Optional
+  }
+]
 ```
 
 ### Autoscaler drift handling
@@ -1042,7 +1075,7 @@ resource "ybm_autoscaler_policy" "example_us_west1" {
 ### Optional
 
 - `backup_replication_spec` (Attributes) Configuration for backup replication. Enables replication of cluster backups to offsite buckets. (see [below for nested schema](#nestedatt--backup_replication_spec))
-- `backup_schedules` (Attributes List) (see [below for nested schema](#nestedatt--backup_schedules))
+- `backup_schedules` (Attributes List) The backup schedule of the cluster. Only one schedule is supported. When set, state, retention_period_in_days, and either cron_expression or time_interval_in_days are required. (see [below for nested schema](#nestedatt--backup_schedules))
 - `cloud_type` (String) The cloud provider where the cluster is deployed: AWS, AZURE or GCP.
 - `cluster_allow_list_ids` (List of String) List of IDs of the allow lists assigned to the cluster.
 - `cmk_spec` (Attributes) KMS Provider Configuration. (see [below for nested schema](#nestedatt--cmk_spec))
@@ -1092,8 +1125,8 @@ Optional:
 - `num_cores` (Number) Number of CPU cores in the nodes of the region.
 - `num_zones` (Number) Number of zones in the region.
 - `public_access` (Boolean)
-- `vpc_id` (String)
-- `vpc_name` (String)
+- `vpc_id` (String) The YugabyteDB Aeon ID of the VPC to deploy the region in, for example `ybm_vpc.<name>.vpc_id`. This is not the VPC ID assigned by the cloud provider. To identify the VPC by name, use vpc_name instead. You can't set both.
+- `vpc_name` (String) The YugabyteDB Aeon name of the VPC to deploy the region in, for example `ybm_vpc.<name>.name`. Alternative to vpc_id. You can't set both.
 
 Read-Only:
 
@@ -1251,12 +1284,12 @@ Read-Only:
 Optional:
 
 - `backup_description` (String) The description of the backup schedule.
-- `cron_expression` (String) The cron expression for the backup schedule
-- `incremental_interval_in_mins` (Number) The time interval in minutes for the incremental backup schedule.
-- `retention_period_in_days` (Number) The retention period of the backup schedule.
+- `cron_expression` (String) The schedule of full backups, as a five-field UNIX cron expression (minute, hour, day of month, month, day of week) in UTC. For example, `0 2 * * 0` runs a full backup every Sunday at 02:00 UTC. Full backups must be 1 to 31 days apart. You can't set both cron_expression and time_interval_in_days.
+- `incremental_interval_in_mins` (Number) The number of minutes between incremental backups, which run between the full backups set by cron_expression or time_interval_in_days. Must be at least 60 and shorter than the time between full backups. Omit it to take only full backups.
+- `retention_period_in_days` (Number) The number of days to retain backups, up to 31. Required when backup_schedules is set.
 - `schedule_id` (String) The ID of the backup schedule. Created automatically when the backup schedule is created. Used to get a specific backup schedule.
-- `state` (String) The state of the backup schedule. Used to pause or resume the backup schedule. Valid values are ACTIVE or PAUSED.
-- `time_interval_in_days` (Number) The time interval in days for the backup schedule.
+- `state` (String) The state of the backup schedule. Used to pause or resume the backup schedule. Valid values are ACTIVE or PAUSED. Required when backup_schedules is set.
+- `time_interval_in_days` (Number) The number of days between full backups, from 1 to 31. You can't set both time_interval_in_days and cron_expression.
 - `use_roles` (Boolean) Backup global YSQL roles in scheduled backups. Defaults to false.
 
 
