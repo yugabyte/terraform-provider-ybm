@@ -26,6 +26,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
 
 // fakeYcp is a stateful stand-in for the YBM /ycp routes. Every declared resource is reported
@@ -564,6 +565,8 @@ type tfHarness struct {
 	t    *testing.T
 	srv  tfprotov6.ProviderServer
 	fake *fakeYcp
+	// host is where the fake YCP listens.
+	host string
 	// private holds the private state Terraform keeps with each state value, by its String.
 	private map[string][]byte
 }
@@ -591,9 +594,6 @@ func newTfHarness(t *testing.T) *tfHarness {
 	t.Helper()
 	t.Setenv("YBM_FF_AMP", "true")
 	ampPollInterval = time.Millisecond
-	// A test whose branch waits for its parent's read_write endpoint gives up after this.
-	ampParentWriterGrace = 2 * time.Second
-	t.Cleanup(func() { ampParentWriterGrace = 3 * time.Minute })
 	t.Cleanup(func() { ampPollInterval = 10 * time.Second })
 	fastByocConflictRetries(t)
 
@@ -614,13 +614,24 @@ func newTfHarness(t *testing.T) *tfHarness {
 	if err != nil || hasErrors(resp.Diagnostics) {
 		t.Fatalf("configure: %v %v", err, resp.Diagnostics)
 	}
-	return &tfHarness{t: t, srv: srv, fake: fake}
+	return &tfHarness{t: t, srv: srv, fake: fake, host: u.Host}
+}
+
+// client returns an API client of the fake YCP, for calling the provider's functions directly.
+func (h *tfHarness) client() *openapiclient.APIClient {
+	cfg := openapiclient.NewConfiguration()
+	cfg.Host = h.host
+	cfg.Scheme = "http"
+	cfg.UserAgent = "terraform-provider-ybm/test"
+	client := openapiclient.NewAPIClient(cfg)
+	client.GetConfig().AddDefaultHeader("Authorization", "Bearer token")
+	return client
 }
 
 // with returns the harness reporting to t, for use from a subtest: a failure in another goroutine
 // than the test's cannot stop it.
 func (h *tfHarness) with(t *testing.T) *tfHarness {
-	return &tfHarness{t: t, srv: h.srv, fake: h.fake}
+	return &tfHarness{t: t, srv: h.srv, fake: h.fake, host: h.host}
 }
 
 func dynamic(t *testing.T, typ tftypes.Type, v tftypes.Value) *tfprotov6.DynamicValue {

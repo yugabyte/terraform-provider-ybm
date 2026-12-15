@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -133,61 +132,189 @@ func ampClusterIDToTf(snap []ampEnvironmentResources, pool, clusterName string, 
 	return optionalString(prior)
 }
 
-// ampParentWriterGrace is how long a new branch waits for its parent to have a read_write endpoint
-// declared. In one apply that endpoint is usually declared within moments of the branch, so a
-// parent with none after this long is taken to be one that will not get one. A var so tests can
-// run out of it without waiting.
-var ampParentWriterGrace = 3 * time.Minute
+// ampForkParent is what a snapshot says of the branch a new branch is forked from.
+type ampForkParent struct {
+	// exists is whether the cluster is declared and the parent branch is declared or reported.
+	exists bool
+	// needsPassword is whether the parent is a main branch without a password yet. Only main, the
+	// branch the cluster is created with, can be without one: a fork copies its parent's.
+	needsPassword bool
+	// writer is the path of the read_write endpoint declared on the parent, or "".
+	writer string
+	env    ampEnvironmentResources
+}
 
-// waitForAmpParentWriter waits until AMP can fork a new branch from its parent. AMP needs the
-// parent's read_write endpoint for two things: on main, the first one sets the cluster's
-// password, which a fork copies, so a fork of main before it is refused; and unless the fork point
-// is given, AMP forks at the parent's latest point, which it reads from that endpoint. The
-// endpoint is often created in the same apply as the branch, so the branch waits for it: as long
-// as it takes once it is declared, and ampParentWriterGrace until then, after which it fails and
-// says what to create.
-func waitForAmpParentWriter(ctx context.Context, scope ampScope, clusterName, parent string, forkPointGiven bool) error {
-	pool := scope.pool()
+func ampForkParentOf(snap []ampEnvironmentResources, pool, clusterName, parent string) ampForkParent {
+	env, ok := ampEnvDeclaring(snap, ampKindCluster, ampClusterName(pool, clusterName))
+	if !ok {
+		return ampForkParent{}
+	}
 	parentPath := ampBranchName(pool, clusterName, parent)
-	started := time.Now()
+	if _, declared := findAmpDesired(env.Desired, ampKindBranch, parentPath); !declared {
+		if _, reported := findAmpObserved(env.Observed, ampKindBranch, parentPath); !reported {
+			return ampForkParent{}
+		}
+	}
+	required, _ := ampBranchPasswordRequired(snap, pool, clusterName, parent)
+	return ampForkParent{
+		exists:        true,
+		needsPassword: required && parent == ampDefaultBranch,
+		writer:        ampBranchWriter(env.Desired, parentPath),
+		env:           env,
+	}
+}
+
+// needsWriter is whether AMP needs the parent's read_write endpoint to fork from it. It needs it
+// for two things: on main, the first one sets the cluster's password, which a fork copies, so a
+// fork of main before it is refused; and unless the fork point is given, AMP forks at the parent's
+// latest point, which it reads from that endpoint.
+func (f ampForkParent) needsWriter(forkPointGiven bool) bool {
+	return f.needsPassword || !forkPointGiven
+}
+
+// noWriterError says what a fork of a parent without a read_write endpoint needs.
+func (f ampForkParent) noWriterError(clusterName, parent string) error {
+	if f.needsPassword {
+		return fmt.Errorf("branch %s of cluster %s has no read_write endpoint, so the cluster has no password yet, "+
+			"and AMP does not fork a branch without one. %s", parent, clusterName, ampParentEndpointHint(parent))
+	}
+	if !f.exists {
+		return fmt.Errorf("branch %s of cluster %s does not exist yet, so it has no read_write endpoint, which AMP forks a branch from. "+
+			"If this configuration creates them: %s", parent, clusterName, ampParentEndpointHint(parent))
+	}
+	hint := ampParentEndpointHint(parent) + " For a fork at a given point, set fork_point_lsn instead."
+	return fmt.Errorf("branch %s of cluster %s has no read_write endpoint, which AMP reads the fork point from. %s", parent, clusterName, hint)
+}
+
+// ampParentEndpointHint says how a configuration gives a new branch its parent's read_write
+// endpoint. Terraform creates a branch and its parent's endpoint in any order unless the branch
+// refers to the endpoint, and the provider cannot see the endpoint in the configuration otherwise.
+func ampParentEndpointHint(parent string) string {
+	return fmt.Sprintf("Create a read_write ybm_amp_endpoint on %s, with a password if it is the cluster's first, "+
+		"and set parent_endpoint_id of this branch to its endpoint_id, so that the branch is created after it.", parent)
+}
+
+// checkAmpParentEndpointID returns an error when id is not the ID of the read_write endpoint of
+// the parent branch.
+func checkAmpParentEndpointID(f ampForkParent, pool, clusterName, parent, id string) error {
+	clusterPrefix := ampKindEndpoint + "/" + ampClusterName(pool, clusterName) + "/"
+	parentPrefix := ampKindEndpoint + "/" + ampBranchName(pool, clusterName, parent) + "/"
+	for _, o := range f.env.Observed {
+		if o.Kind != ampKindEndpoint || o.Attrs["id"] != id || !strings.HasPrefix(o.ID, clusterPrefix) {
+			continue
+		}
+		names := strings.Split(strings.TrimPrefix(o.ID, clusterPrefix), "/")
+		endpoint := names[len(names)-1]
+		if !strings.HasPrefix(o.ID, parentPrefix) {
+			return fmt.Errorf("parent_endpoint_id %s is endpoint %s of branch %s, not of %s, which this branch is forked from",
+				id, endpoint, names[0], parent)
+		}
+		if o.ID != ampKindEndpoint+"/"+f.writer {
+			return fmt.Errorf("parent_endpoint_id %s is endpoint %s of branch %s, which is not read_write. "+
+				"AMP forks a branch from its parent's read_write endpoint", id, endpoint, parent)
+		}
+		return nil
+	}
+	return fmt.Errorf("parent_endpoint_id %s is not the ID of an endpoint of cluster %s", id, clusterName)
+}
+
+// checkAmpParentEndpointPlan refuses, at plan time, a new branch that AMP could not fork: one
+// whose parent has no read_write endpoint and that does not say, with parent_endpoint_id, that the
+// configuration creates one. Terraform shows the provider one resource at a time, so the reference
+// is the only way to tell that configuration from one that forgot the endpoint; it also makes
+// Terraform create the endpoint first. An endpoint_id that is not known yet is one of an endpoint
+// this apply creates, and is checked when the branch is created. A known one is checked here.
+//
+// A branch that is created again because its cluster is replaced, which shows as a cluster_id not
+// known yet, is planned like a new one in a new cluster. An existing branch is left alone: its
+// parent's endpoint mattered only when it was forked.
+//
+// What cannot be read is left to the apply, which reports it in full.
+func checkAmpParentEndpointPlan(ctx context.Context, p provider, req resource.ModifyPlanRequest) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if !p.configured {
+		return diags
+	}
+	config := func(name string) types.String {
+		var v types.String
+		if req.Config.GetAttribute(ctx, path.Root(name), &v).HasError() {
+			return types.StringUnknown()
+		}
+		return v
+	}
+	clusterID := config("cluster_id")
+	if !req.State.Raw.IsNull() && !clusterID.IsUnknown() {
+		return diags
+	}
+	endpointID, parentBranch, forkPoint := config("parent_endpoint_id"), config("parent_branch"), config("fork_point_lsn")
+	environmentId, storagePool, clusterName := config("environment_id"), config("storage_pool"), config("cluster_name")
+	if endpointID.IsUnknown() || parentBranch.IsUnknown() || clusterName.IsUnknown() {
+		return diags
+	}
+	parent := stringOr(parentBranch, ampDefaultBranch)
+	// A cluster whose ID, environment or storage pool is not known yet does not exist yet, and
+	// neither does anything in it.
+	var forkParent ampForkParent
+	pool := ""
+	if !clusterID.IsUnknown() && !environmentId.IsUnknown() && !storagePool.IsUnknown() {
+		accountId, ok, _ := getAccountId(ctx, p.client)
+		if !ok {
+			return diags
+		}
+		scope := newAmpScope(p.client, accountId, stringOr(environmentId, ""), stringOr(storagePool, ""))
+		snap, err := scope.snapshot(ctx)
+		if err != nil {
+			return diags
+		}
+		pool = scope.pool()
+		forkParent = ampForkParentOf(snap, pool, clusterName.ValueString(), parent)
+	}
+	if !endpointID.IsNull() {
+		if forkParent.exists {
+			if err := checkAmpParentEndpointID(forkParent, pool, clusterName.ValueString(), parent, endpointID.ValueString()); err != nil {
+				diags.AddAttributeError(path.Root("parent_endpoint_id"), "Not the parent's read_write endpoint", err.Error())
+			}
+		}
+		return diags
+	}
+	if forkParent.writer == "" && forkParent.needsWriter(!forkPoint.IsNull()) {
+		diags.AddAttributeError(path.Root("parent_endpoint_id"), "Missing parent_endpoint_id",
+			forkParent.noWriterError(clusterName.ValueString(), parent).Error())
+	}
+	return diags
+}
+
+// waitForAmpParentWriter waits until AMP can fork a new branch from its parent, which it does
+// from the parent's read_write endpoint (see needsWriter). A parent without one fails at once and
+// says what to create: the plan lets a branch through only when the endpoint exists or is given
+// with parent_endpoint_id, which makes Terraform create it first. An endpoint that is declared is
+// waited for, for as long as it takes to come up.
+func waitForAmpParentWriter(ctx context.Context, scope ampScope, clusterName, parent string, forkPointGiven bool, parentEndpointID string) error {
+	pool := scope.pool()
 	retried := ampRetryClock{}
 	return ampPoll(ctx, "a read_write endpoint on branch "+parent, func(ctx context.Context) (string, error) {
 		snap, err := scope.snapshot(ctx)
 		if err != nil {
 			return "", err
 		}
-		env, ok := ampEnvDeclaring(snap, ampKindCluster, ampClusterName(pool, clusterName))
-		if !ok {
-			// Creating the branch reports the missing cluster.
+		forkParent := ampForkParentOf(snap, pool, clusterName, parent)
+		if !forkParent.exists {
+			// Creating the branch reports the missing cluster or parent.
 			return "", nil
 		}
-		if _, declared := findAmpDesired(env.Desired, ampKindBranch, parentPath); !declared {
-			if _, reported := findAmpObserved(env.Observed, ampKindBranch, parentPath); !reported {
-				// Creating the branch reports the missing parent.
-				return "", nil
+		if parentEndpointID != "" {
+			if err := checkAmpParentEndpointID(forkParent, pool, clusterName, parent, parentEndpointID); err != nil {
+				return "", err
 			}
 		}
-		// Only main, the branch the cluster is created with, can be without a password: a fork
-		// copies its parent's.
-		required, _ := ampBranchPasswordRequired(snap, pool, clusterName, parent)
-		needsPassword := required && parent == ampDefaultBranch
-		if !needsPassword && forkPointGiven {
+		if !forkParent.needsWriter(forkPointGiven) {
 			return "", nil
 		}
-		writer := ampBranchWriter(env.Desired, parentPath)
+		writer := forkParent.writer
 		if writer == "" {
-			if time.Since(started) < ampParentWriterGrace {
-				return fmt.Sprintf("branch %s has no read_write endpoint yet", parent), nil
-			}
-			if needsPassword {
-				return "", fmt.Errorf("branch %s of cluster %s has no read_write endpoint, so the cluster has no password yet, "+
-					"and AMP does not fork a branch without one. Create the read_write endpoint on %s, with a password, "+
-					"before this branch or in the same apply. %s", parent, clusterName, parent, ampDependsOnHint)
-			}
-			return "", fmt.Errorf("branch %s of cluster %s has no read_write endpoint, which AMP reads the fork point from. "+
-				"Create a read_write endpoint on %s before this branch or in the same apply, or set fork_point_lsn. %s",
-				parent, clusterName, parent, ampDependsOnHint)
+			return "", forkParent.noWriterError(clusterName, parent)
 		}
+		env := forkParent.env
 		if o, ok := findAmpObserved(env.Observed, ampKindEndpoint, writer); ok {
 			err = retried.check(o)
 		}
@@ -204,10 +331,6 @@ func waitForAmpParentWriter(ctx context.Context, scope ampScope, clusterName, pa
 		return "", nil
 	})
 }
-
-// ampDependsOnHint is for an endpoint that is in the configuration but was not started in time:
-// Terraform runs a limited number of resources at once, and waiting branches can hold them all.
-const ampDependsOnHint = "If the endpoint is in the configuration, make this branch depend on it with depends_on."
 
 // ampBranchWriter returns the path of the read_write endpoint declared on a branch, or "" when
 // there is none.
@@ -275,6 +398,14 @@ func (r *resourceAmpBranch) Schema(_ context.Context, _ resource.SchemaRequest, 
 		Validators:    []validator.String{stringvalidator.RegexMatches(ampLsnPattern, "must be an LSN of the form X/X")},
 		PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 	}
+	attributes["parent_endpoint_id"] = schema.StringAttribute{
+		Description: "The endpoint_id of the parent branch's read_write endpoint, which AMP forks the branch from. " +
+			"Set it to that ybm_amp_endpoint's endpoint_id when the endpoint is created in the same apply as this branch: " +
+			"the branch is then created after it. Required when the parent branch has no read_write endpoint yet, " +
+			"unless fork_point_lsn is given and the cluster has its password. Used only to create the branch: " +
+			"a later change to it, or to the endpoint, changes nothing in the branch.",
+		Optional: true,
+	}
 	attributes["pg_settings"] = ampPgSettingsAttribute("PostgreSQL settings of the branch, such as work_mem. They apply to every endpoint on the branch; " +
 		"an endpoint's own pg_settings override them.")
 	attributes["extensions"] = ampExtensionsAttribute("Extensions to install in the branch.")
@@ -324,6 +455,7 @@ func (r resourceAmpBranch) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	}
 	resp.Diagnostics.Append(checkAmpParentPlan(ctx, req.Plan)...)
 	resp.Diagnostics.Append(checkAmpByocAccountPlan(ctx, r.p, req)...)
+	resp.Diagnostics.Append(checkAmpParentEndpointPlan(ctx, r.p, req)...)
 	resp.Diagnostics.Append(ampRefuseReplacement(ctx, req, "branch", "data, endpoints or forks", ampBranchFixedAttributes)...)
 	var ttl types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("ttl"), &ttl)...)
@@ -402,7 +534,7 @@ func (r resourceAmpBranch) Create(ctx context.Context, req resource.CreateReques
 		parent = plan.ParentBranch.ValueString()
 	}
 	spec := ampBranchSpec{ForkPointLsn: plan.ForkPointLsn.ValueString()}
-	if err := waitForAmpParentWriter(ctx, scope, clusterName, parent, spec.ForkPointLsn != ""); err != nil {
+	if err := waitForAmpParentWriter(ctx, scope, clusterName, parent, spec.ForkPointLsn != "", plan.ParentEndpointID.ValueString()); err != nil {
 		resp.Diagnostics.AddError("Unable to create branch "+branchName, err.Error())
 		return
 	}
@@ -489,18 +621,19 @@ func resourceAmpBranchRead(ctx context.Context, scope ampScope, clusterName, bra
 		extensions = ampImportedForkExtensions(spec, extensions)
 	}
 	branch = AmpBranch{
-		AccountID:     types.StringValue(scope.accountId),
-		EnvironmentID: optionalString(prior.EnvironmentID),
-		StoragePool:   optionalString(prior.StoragePool),
-		ClusterName:   types.StringValue(clusterName),
-		ClusterID:     ampClusterIDToTf(snap, pool, clusterName, prior.ClusterID),
-		BranchName:    types.StringValue(branchName),
-		ForkPointLsn:  tfString(spec.ForkPointLsn),
-		PgSettings:    mapToTf(derefMap(spec.PgSettings), prior.PgSettings),
-		Extensions:    stringsToTf(ampKeptExtensions(extensions, prior.Extensions), prior.Extensions),
-		Ttl:           types.StringNull(),
-		ForceDestroy:  prior.ForceDestroy,
-		State:         types.StringValue("creating"),
+		AccountID:        types.StringValue(scope.accountId),
+		EnvironmentID:    optionalString(prior.EnvironmentID),
+		StoragePool:      optionalString(prior.StoragePool),
+		ClusterName:      types.StringValue(clusterName),
+		ClusterID:        ampClusterIDToTf(snap, pool, clusterName, prior.ClusterID),
+		BranchName:       types.StringValue(branchName),
+		ForkPointLsn:     tfString(spec.ForkPointLsn),
+		ParentEndpointID: optionalString(prior.ParentEndpointID),
+		PgSettings:       mapToTf(derefMap(spec.PgSettings), prior.PgSettings),
+		Extensions:       stringsToTf(ampKeptExtensions(extensions, prior.Extensions), prior.Extensions),
+		Ttl:              types.StringNull(),
+		ForceDestroy:     prior.ForceDestroy,
+		State:            types.StringValue("creating"),
 	}
 	if o, ok := findAmpObserved(env.Observed, ampKindBranch, branchPath); ok {
 		branch.BranchID = tfString(o.Attrs["id"])

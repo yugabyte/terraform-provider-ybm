@@ -4,6 +4,11 @@ resource "ybm_amp_branch" "dev" {
   cluster_id   = ybm_amp_cluster.example.cluster_id
   branch_name  = "dev"
 
+  # AMP forks a branch from its parent's read_write endpoint. When that endpoint is created in the
+  # same apply, refer to it here, so that the branch is created after it. Not needed when the
+  # parent already has one.
+  parent_endpoint_id = ybm_amp_endpoint.primary.endpoint_id
+
   # Optional; both can be changed in place, and extensions can only be added
   pg_settings = {
     work_mem = "128MB"
@@ -11,7 +16,7 @@ resource "ybm_amp_branch" "dev" {
   extensions = ["vector"]
 }
 
-# A branch forked from another branch at a given LSN
+# A branch forked from another branch at a given LSN, which needs no endpoint on that branch
 resource "ybm_amp_branch" "feature" {
   cluster_name   = ybm_amp_cluster.example.cluster_name
   cluster_id     = ybm_amp_cluster.example.cluster_id
@@ -27,4 +32,7 @@ resource "ybm_amp_branch" "byoc_dev" {
   cluster_name   = ybm_amp_byoc_cluster.example.cluster_name
   cluster_id     = ybm_amp_byoc_cluster.example.cluster_id
   branch_name    = "dev"
+
+  # The read_write endpoint on main of the BYOC cluster, when it is created in the same apply
+  parent_endpoint_id = ybm_amp_endpoint.byoc_primary.endpoint_id
 }
