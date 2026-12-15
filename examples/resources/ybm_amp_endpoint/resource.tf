@@ -17,6 +17,14 @@ resource "ybm_amp_endpoint" "replica" {
   endpoint_name = "replica"
   cpu           = "2"
   memory        = "16Gi"
+
+  # Advanced storage settings; changing them restarts the endpoint
+  pageserver_settings = {
+    "tenant_config.pitr_interval" = "7 days"
+  }
+  safekeeper_settings = {
+    heartbeat_timeout = "10s"
+  }
 }
 
 # The read-write endpoint of a branch, which uses the cluster's password
@@ -33,4 +41,32 @@ resource "ybm_amp_endpoint" "dev" {
   pg_settings = {
     work_mem = "64MB"
   }
+}
+
+# An endpoint of a BYOC cluster, placed on tainted nodes and spread over zones
+resource "ybm_amp_endpoint" "byoc_replica" {
+  environment_id = ybm_amp_byoc_cluster.example.environment_id
+  storage_pool   = ybm_amp_byoc_cluster.example.storage_pool
+  cluster_name   = ybm_amp_byoc_cluster.example.cluster_name
+  cluster_id     = ybm_amp_byoc_cluster.example.cluster_id
+  endpoint_name  = "replica"
+
+  tolerations = [{
+    key      = "dedicated"
+    operator = "Equal"
+    value    = "postgres"
+    effect   = "NoSchedule"
+  }]
+
+  topology_spread_constraints = [{
+    max_skew           = 1
+    topology_key       = "topology.kubernetes.io/zone"
+    when_unsatisfiable = "ScheduleAnyway"
+    label_selector = {
+      # Every endpoint pod of the cluster carries this label
+      match_labels = {
+        "amp.yugabyte.com/cluster-id" = ybm_amp_byoc_cluster.example.cluster_id
+      }
+    }
+  }]
 }

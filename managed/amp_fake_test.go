@@ -197,6 +197,26 @@ var fakeEngineExtensions = map[string][]string{"aidb": {"age", "pg_cron", "pgvec
 
 // fakeUnknownExtension reports whether AMP's catalog lacks an extension. Tests name such an
 // extension with this prefix.
+// fakeRefusal returns the error YCP answers a write with, for what it refuses to have declared: a
+// write lease on a branch that does not exist yet, and scheduling on an endpoint of a shared
+// cluster.
+func fakeRefusal(before, after []ampResource, shared bool) error {
+	for _, r := range after {
+		var spec map[string]json.RawMessage
+		_ = json.Unmarshal(r.Spec, &spec)
+		_, existed := findAmpDesired(before, r.Kind, r.Name)
+		if r.Kind == ampKindBranch && !existed && spec["write_token_settings"] != nil {
+			return &ycpError{StatusCode: http.StatusBadRequest, Message: fmt.Sprintf(
+				`{"code":"VALIDATION_ERROR","message":"validation error: branch %q: write_token_settings cannot be declared until the branch exists"}`, r.Name)}
+		}
+		if r.Kind == ampKindEndpoint && shared && (spec["tolerations"] != nil || spec["topology_spread_constraints"] != nil) {
+			return &ycpError{StatusCode: http.StatusBadRequest, Message: `{"code":"VALIDATION_ERROR","message":"validation error: ` +
+				`tolerations and topology_spread_constraints is available on BYOC environments only"}`}
+		}
+	}
+	return nil
+}
+
 func fakeUnknownExtension(name string) bool {
 	return strings.HasPrefix(name, "missing_")
 }
@@ -499,6 +519,10 @@ func (f *fakeYcp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				f.fail(w, &ycpError{StatusCode: http.StatusConflict, Message: `{"code":"VERSION_CONFLICT","message":"the desired state has changed since it was read"}`})
 				return
 			}
+			if err := fakeRefusal(env.desired, req.Resources, false); err != nil {
+				f.fail(w, err)
+				return
+			}
 			bumpGenerations(env.desired, req.Resources)
 			env.desired = req.Resources
 			f.notePasswords("byoc:"+id, env.desired)
@@ -544,6 +568,9 @@ func (f *fakeYcp) serveManaged(w http.ResponseWriter, r *http.Request, body []by
 		before := copyResources(f.managed[region.Region])
 		// The real route carries no storage pool row in the response; the pool is implied.
 		after, err := applyAmpIntent(copyResources(before), intent, region.Resources)
+		if err == nil {
+			err = fakeRefusal(before, after, true)
+		}
 		if err != nil {
 			f.fail(w, err)
 			return
@@ -674,6 +701,12 @@ func tfValue(t *testing.T, typ tftypes.Type, v interface{}) tftypes.Value {
 			elem = typ.(tftypes.Set).ElementType
 		}
 		vals := []tftypes.Value{}
+		if items, ok := v.([]map[string]interface{}); ok {
+			for _, item := range items {
+				vals = append(vals, tfValue(t, elem, item))
+			}
+			return tftypes.NewValue(typ, vals)
+		}
 		for _, s := range v.([]string) {
 			vals = append(vals, tftypes.NewValue(elem, s))
 		}
@@ -752,7 +785,7 @@ func (h *tfHarness) plan(name string, prior tftypes.Value, config map[string]int
 				continue
 			}
 			// In a configured nested object too, a null computed attribute is the prior one.
-			if nt := nestedTypes[k]; nt != nil && !v.IsNull() && priorAttrs[k].IsKnown() && !priorAttrs[k].IsNull() {
+			if nt := nestedTypes[k]; nt != nil && v.Type().Is(tftypes.Object{}) && !v.IsNull() && priorAttrs[k].IsKnown() && !priorAttrs[k].IsNull() {
 				var configured, priorInner map[string]tftypes.Value
 				_ = v.As(&configured)
 				_ = priorAttrs[k].As(&priorInner)

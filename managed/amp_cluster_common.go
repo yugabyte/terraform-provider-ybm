@@ -273,14 +273,15 @@ func ampClusterAttributes() map[string]schema.Attribute {
 			Computed:    true,
 		},
 		"main_branch": schema.SingleNestedAttribute{
-			Description: "The main branch, which the cluster is created with. Removing this attribute clears its pg_settings and " +
+			Description: "The main branch, which the cluster is created with. Removing this attribute clears its pg_settings, resets its write_lease and " +
 				"stops managing its extensions, which the branch keeps, as removing them one by one does.",
 			Optional: true,
 			Computed: true,
 			Attributes: map[string]schema.Attribute{
 				"pg_settings": ampPgSettingsAttribute(
 					"PostgreSQL settings of the main branch, such as work_mem. They apply to every endpoint on main; an endpoint's own pg_settings override them."),
-				"extensions": ampExtensionsAttribute("Extensions to install in the main branch. A branch forked from main starts with them."),
+				"write_lease": ampWriteLeaseAttribute("the main branch"),
+				"extensions":  ampExtensionsAttribute("Extensions to install in the main branch. A branch forked from main starts with them."),
 				"id": schema.StringAttribute{
 					Description:   "The ID of the main branch.",
 					Computed:      true,
@@ -307,8 +308,12 @@ type ampEndpointConfig struct {
 	Memory           string
 	ConnectivityMode string
 	// nil when Terraform does not manage them.
-	AllowedCidrs *[]string
-	PgSettings   *map[string]string
+	AllowedCidrs       *[]string
+	PgSettings         *map[string]string
+	PageserverSettings *map[string]interface{}
+	SafekeeperSettings *map[string]interface{}
+	Tolerations        *[]ampToleration
+	TopologySpread     *[]ampTopologySpread
 }
 
 // ampClusterConfig is the configuration of a cluster and its main branch.
@@ -316,6 +321,7 @@ type ampClusterConfig struct {
 	PgVersion        int64
 	Engine           string
 	BranchPgSettings *map[string]string
+	BranchWriteLease *ampWriteTokenSettings
 	BranchExtensions []string
 }
 
@@ -341,6 +347,19 @@ func newAmpEndpointConfig(role string, plan AmpEndpoint, prior *AmpEndpoint) (am
 	}
 	c.AllowedCidrs = managedStrings(plan.AllowedCidrs, priorCidrs)
 	c.PgSettings = managedMap(plan.PgSettings, priorPg)
+	if prior == nil {
+		c.PageserverSettings = managedDaemonSettings(plan.PageserverSettings, nil)
+		c.SafekeeperSettings = managedDaemonSettings(plan.SafekeeperSettings, nil)
+		c.Tolerations = managedScheduling(plan.Tolerations != nil, ampTolerationsFromTf(plan.Tolerations), false, false, nil)
+		c.TopologySpread = managedScheduling(plan.TopologySpread != nil, ampTopologySpreadFromTf(plan.TopologySpread), false, false, nil)
+	} else {
+		c.PageserverSettings = managedDaemonSettings(plan.PageserverSettings, &prior.PageserverSettings)
+		c.SafekeeperSettings = managedDaemonSettings(plan.SafekeeperSettings, &prior.SafekeeperSettings)
+		c.Tolerations = managedScheduling(plan.Tolerations != nil, ampTolerationsFromTf(plan.Tolerations),
+			true, prior.Tolerations != nil, ampTolerationsFromTf(prior.Tolerations))
+		c.TopologySpread = managedScheduling(plan.TopologySpread != nil, ampTopologySpreadFromTf(plan.TopologySpread),
+			true, prior.TopologySpread != nil, ampTopologySpreadFromTf(prior.TopologySpread))
+	}
 	// AMP wants cpu and memory declared together on a resize, so an unset memory follows the new
 	// cpu the way the service defaults it.
 	if prior != nil && c.Memory == "" && c.Cpu != "" {
@@ -353,12 +372,15 @@ func newAmpEndpointConfig(role string, plan AmpEndpoint, prior *AmpEndpoint) (am
 	return c, nil
 }
 
-func newAmpClusterConfig(pgVersion types.Int64, engine types.String,
-	branchPgSettings types.Map, branchExtensions []types.String, priorBranchPgSettings types.Map) ampClusterConfig {
+// newAmpClusterConfig returns the configuration of a cluster with the given main_branch. prior is
+// the main_branch in state, or null for a new cluster.
+func newAmpClusterConfig(pgVersion types.Int64, engine types.String, mainBranch, prior types.Object) ampClusterConfig {
+	main, priorMain := ampMainBranchOf(mainBranch), ampMainBranchOf(prior)
 	c := ampClusterConfig{
 		Engine:           stringOr(engine, ""),
-		BranchPgSettings: managedMap(branchPgSettings, priorBranchPgSettings),
-		BranchExtensions: stringsFromTf(branchExtensions),
+		BranchPgSettings: managedMap(main.PgSettings, priorMain.PgSettings),
+		BranchWriteLease: managedWriteLease(main.WriteLease, priorMain.WriteLease),
+		BranchExtensions: stringsFromTf(main.Extensions),
 	}
 	if known(pgVersion.IsNull(), pgVersion.IsUnknown()) {
 		c.PgVersion = pgVersion.ValueInt64()
@@ -479,11 +501,12 @@ func (c ampClusterConfig) clusterSpec() ampClusterSpec {
 
 // mainBranchSpec returns the main branch's spec. A new branch takes no extensions, and the main
 // branch has the cluster's from the start, so they are only declared on it once it exists, which
-// is how more are added.
+// is how more are added. A new branch takes no write lease either.
 func (c ampClusterConfig) mainBranchSpec(exists bool) ampBranchSpec {
 	spec := ampBranchSpec{PgSettings: c.BranchPgSettings}
 	if exists {
 		spec.Extensions = c.BranchExtensions
+		spec.WriteTokenSettings = c.BranchWriteLease
 	}
 	return spec
 }
@@ -492,7 +515,10 @@ func (c ampClusterConfig) mainBranchSpec(exists bool) ampBranchSpec {
 // fields AMP can change in place are sent. Nested maps are sent whole, since an update replaces
 // them rather than merging them.
 func (c ampEndpointConfig) spec(full bool) ampEndpointSpec {
-	spec := ampEndpointSpec{PgSettings: c.PgSettings}
+	spec := ampEndpointSpec{
+		PgSettings: c.PgSettings, PageserverSettings: c.PageserverSettings, SafekeeperSettings: c.SafekeeperSettings,
+		Tolerations: c.Tolerations, TopologySpreadConstraints: c.TopologySpread,
+	}
 	if c.Cpu != "" || c.Memory != "" {
 		spec.Resources = &ampEndpointResources{CPU: c.Cpu, Memory: c.Memory}
 	}
@@ -661,6 +687,7 @@ func modifyAmpClusterPlan(ctx context.Context, req resource.ModifyPlanRequest, r
 // ampMainBranchAttrTypes are the attribute types of main_branch.
 var ampMainBranchAttrTypes = map[string]attr.Type{
 	"pg_settings": types.MapType{ElemType: types.StringType},
+	"write_lease": types.ObjectType{AttrTypes: ampWriteLeaseAttrTypes},
 	"extensions":  types.SetType{ElemType: types.StringType},
 	"id":          types.StringType,
 	"state":       types.StringType,
@@ -688,6 +715,7 @@ func ampMainBranchToTf(status ampClusterStatus, prior types.Object) types.Object
 	p := ampMainBranchOf(prior)
 	return AmpMainBranch{
 		PgSettings: mapToTf(derefMap(status.Config.BranchPgSettings), p.PgSettings),
+		WriteLease: ampWriteLeaseToTf(status.Config.BranchWriteLease, p.WriteLease),
 		Extensions: stringsToTf(ampKeptExtensions(status.Config.BranchExtensions, p.Extensions), p.Extensions),
 		ID:         tfString(status.BranchID),
 		State:      tfString(status.BranchState),
@@ -709,10 +737,10 @@ func planAmpMainBranchRemoved(ctx context.Context, req resource.ModifyPlanReques
 		return diags
 	}
 	b := ampMainBranchOf(prior)
-	if b.PgSettings.IsNull() && b.Extensions == nil {
+	if b.PgSettings.IsNull() && b.WriteLease == nil && b.Extensions == nil {
 		return diags
 	}
-	b.PgSettings, b.Extensions, b.State = types.MapNull(types.StringType), nil, types.StringUnknown()
+	b.PgSettings, b.WriteLease, b.Extensions, b.State = types.MapNull(types.StringType), nil, nil, types.StringUnknown()
 	diags.Append(resp.Plan.SetAttribute(ctx, path.Root("main_branch"), b.object())...)
 	return diags
 }
@@ -811,6 +839,8 @@ func readAmpEndpoint(desired []ampResource, observed []ampObserved, path string)
 			s.Config.AllowedCidrs = es.Connectivity.AllowedCidrs
 		}
 		s.Config.PgSettings = es.PgSettings
+		s.Config.PageserverSettings, s.Config.SafekeeperSettings = es.PageserverSettings, es.SafekeeperSettings
+		s.Config.Tolerations, s.Config.TopologySpread = es.Tolerations, es.TopologySpreadConstraints
 	}
 	s.State = "creating"
 	if o, ok := findAmpObserved(observed, ampKindEndpoint, path); ok {
@@ -881,7 +911,7 @@ func readAmpCluster(desired []ampResource, observed []ampObserved, pool, cluster
 		if err := json.Unmarshal(main.Spec, &bs); err != nil {
 			return s, true, fmt.Errorf("unable to parse the spec of the main branch of cluster %s: %v", cluster, err)
 		}
-		s.Config.BranchPgSettings = bs.PgSettings
+		s.Config.BranchPgSettings, s.Config.BranchWriteLease = bs.PgSettings, bs.WriteTokenSettings
 	}
 	// Until the agent reports the main branch, it has no ID.
 	s.BranchState = "creating"
@@ -939,6 +969,17 @@ func createAmpCluster(ctx context.Context, scope ampScope, region, clusterName s
 	if err := waitForAmp(ctx, scope, ampClusterTargets(pool, clusterName)); err != nil {
 		return true, fmt.Errorf("the cluster did not become ready: %v", err)
 	}
+	// AMP takes a write lease only on a branch that exists.
+	if config.BranchWriteLease != nil {
+		mainPath := ampBranchName(pool, clusterName, ampDefaultBranch)
+		items := []ampPatchItem{{Kind: ampKindBranch, Name: mainPath, Spec: ampBranchSpec{WriteTokenSettings: config.BranchWriteLease}}}
+		if err := scope.apply(ctx, region, ampIntentUpdate, items); err != nil {
+			return true, fmt.Errorf("unable to set the write lease of the main branch: %v", err)
+		}
+		if err := waitForAmp(ctx, scope, []ampTarget{{Kind: ampKindBranch, Name: mainPath}}); err != nil {
+			return true, fmt.Errorf("the write lease of the main branch was not applied: %v", err)
+		}
+	}
 	return true, nil
 }
 
@@ -969,7 +1010,7 @@ func updateAmpCluster(ctx context.Context, scope ampScope, region, clusterName s
 			spec.Extensions = ampWithExtensions(spec.Extensions, ampBranchExtensions(env, scope.pool(), clusterName, ampDefaultBranch, false))
 		}
 	}
-	if spec.PgSettings == nil && spec.Extensions == nil {
+	if spec.PgSettings == nil && spec.WriteTokenSettings == nil && spec.Extensions == nil {
 		return nil
 	}
 	return scope.apply(ctx, region, ampIntentUpdate, []ampPatchItem{{Kind: ampKindBranch, Name: mainPath, Spec: spec}})
@@ -1194,7 +1235,7 @@ func ampImportedStrings(values []types.String) []types.String {
 // ampImportedMainBranch is the prior main_branch of a read of an imported cluster: it takes main's
 // settings and all its extensions from AMP.
 func ampImportedMainBranch() types.Object {
-	return AmpMainBranch{PgSettings: ampEmptyMap(), Extensions: ampAllExtensions, ID: types.StringNull(), State: types.StringNull()}.object()
+	return AmpMainBranch{PgSettings: ampEmptyMap(), WriteLease: ampImportedWriteLease(), Extensions: ampAllExtensions, ID: types.StringNull(), State: types.StringNull()}.object()
 }
 
 // ampImportedMainBranchOf leaves out of an imported cluster's main_branch what main does not have.

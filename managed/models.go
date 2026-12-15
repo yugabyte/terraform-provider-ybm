@@ -660,9 +660,48 @@ type ByocCluster struct {
 // AmpMainBranch is a cluster's main_branch: the branch the cluster is created with.
 type AmpMainBranch struct {
 	PgSettings types.Map      `tfsdk:"pg_settings"`
+	WriteLease *AmpWriteLease `tfsdk:"write_lease"`
 	Extensions []types.String `tfsdk:"extensions"`
 	ID         types.String   `tfsdk:"id"`
 	State      types.String   `tfsdk:"state"`
+}
+
+// AmpWriteLease is a branch's write lease.
+type AmpWriteLease struct {
+	TtlMs        types.Int64 `tfsdk:"ttl_ms"`
+	RenewSeconds types.Int64 `tfsdk:"renew_seconds"`
+}
+
+// AmpToleration is a Kubernetes toleration of an endpoint's pod.
+type AmpToleration struct {
+	Key               types.String `tfsdk:"key"`
+	Operator          types.String `tfsdk:"operator"`
+	Value             types.String `tfsdk:"value"`
+	Effect            types.String `tfsdk:"effect"`
+	TolerationSeconds types.Int64  `tfsdk:"toleration_seconds"`
+}
+
+type AmpLabelExpression struct {
+	Key      types.String   `tfsdk:"key"`
+	Operator types.String   `tfsdk:"operator"`
+	Values   []types.String `tfsdk:"values"`
+}
+
+type AmpLabelSelector struct {
+	MatchLabels      types.Map            `tfsdk:"match_labels"`
+	MatchExpressions []AmpLabelExpression `tfsdk:"match_expressions"`
+}
+
+// AmpTopologySpread is a Kubernetes topology spread constraint of an endpoint's pod.
+type AmpTopologySpread struct {
+	MaxSkew            types.Int64       `tfsdk:"max_skew"`
+	TopologyKey        types.String      `tfsdk:"topology_key"`
+	WhenUnsatisfiable  types.String      `tfsdk:"when_unsatisfiable"`
+	LabelSelector      *AmpLabelSelector `tfsdk:"label_selector"`
+	MinDomains         types.Int64       `tfsdk:"min_domains"`
+	NodeAffinityPolicy types.String      `tfsdk:"node_affinity_policy"`
+	NodeTaintsPolicy   types.String      `tfsdk:"node_taints_policy"`
+	MatchLabelKeys     []types.String    `tfsdk:"match_label_keys"`
 }
 
 type ByocStoragePool struct {
@@ -697,6 +736,7 @@ type AmpBranch struct {
 	ParentBranch  types.String   `tfsdk:"parent_branch"`
 	ForkPointLsn  types.String   `tfsdk:"fork_point_lsn"`
 	PgSettings    types.Map      `tfsdk:"pg_settings"`
+	WriteLease    *AmpWriteLease `tfsdk:"write_lease"`
 	Extensions    []types.String `tfsdk:"extensions"`
 	Ttl           types.String   `tfsdk:"ttl"`
 	ForceDestroy  types.Bool     `tfsdk:"force_destroy"`
@@ -705,28 +745,32 @@ type AmpBranch struct {
 }
 
 type AmpEndpoint struct {
-	AccountID             types.String    `tfsdk:"account_id"`
-	EnvironmentID         types.String    `tfsdk:"environment_id"`
-	StoragePool           types.String    `tfsdk:"storage_pool"`
-	ClusterName           types.String    `tfsdk:"cluster_name"`
-	ClusterID             types.String    `tfsdk:"cluster_id"`
-	BranchName            types.String    `tfsdk:"branch_name"`
-	EndpointName          types.String    `tfsdk:"endpoint_name"`
-	Role                  types.String    `tfsdk:"role"`
-	Credentials           *AmpCredentials `tfsdk:"credentials"`
-	Cpu                   types.String    `tfsdk:"cpu"`
-	Memory                types.String    `tfsdk:"memory"`
-	SuspendTimeoutSeconds types.Int64     `tfsdk:"suspend_timeout_seconds"`
-	ConnectivityMode      types.String    `tfsdk:"connectivity_mode"`
-	AllowedCidrs          []types.String  `tfsdk:"allowed_cidrs"`
-	PgSettings            types.Map       `tfsdk:"pg_settings"`
-	EndpointID            types.String    `tfsdk:"endpoint_id"`
-	State                 types.String    `tfsdk:"state"`
-	Host                  types.String    `tfsdk:"host"`
-	Port                  types.String    `tfsdk:"port"`
-	Username              types.String    `tfsdk:"username"`
-	Database              types.String    `tfsdk:"database"`
-	TlsCaCertificate      types.String    `tfsdk:"tls_ca_certificate"`
+	AccountID             types.String        `tfsdk:"account_id"`
+	EnvironmentID         types.String        `tfsdk:"environment_id"`
+	StoragePool           types.String        `tfsdk:"storage_pool"`
+	ClusterName           types.String        `tfsdk:"cluster_name"`
+	ClusterID             types.String        `tfsdk:"cluster_id"`
+	BranchName            types.String        `tfsdk:"branch_name"`
+	EndpointName          types.String        `tfsdk:"endpoint_name"`
+	Role                  types.String        `tfsdk:"role"`
+	Credentials           *AmpCredentials     `tfsdk:"credentials"`
+	Cpu                   types.String        `tfsdk:"cpu"`
+	Memory                types.String        `tfsdk:"memory"`
+	SuspendTimeoutSeconds types.Int64         `tfsdk:"suspend_timeout_seconds"`
+	ConnectivityMode      types.String        `tfsdk:"connectivity_mode"`
+	AllowedCidrs          []types.String      `tfsdk:"allowed_cidrs"`
+	PgSettings            types.Map           `tfsdk:"pg_settings"`
+	PageserverSettings    types.Map           `tfsdk:"pageserver_settings"`
+	SafekeeperSettings    types.Map           `tfsdk:"safekeeper_settings"`
+	Tolerations           []AmpToleration     `tfsdk:"tolerations"`
+	TopologySpread        []AmpTopologySpread `tfsdk:"topology_spread_constraints"`
+	EndpointID            types.String        `tfsdk:"endpoint_id"`
+	State                 types.String        `tfsdk:"state"`
+	Host                  types.String        `tfsdk:"host"`
+	Port                  types.String        `tfsdk:"port"`
+	Username              types.String        `tfsdk:"username"`
+	Database              types.String        `tfsdk:"database"`
+	TlsCaCertificate      types.String        `tfsdk:"tls_ca_certificate"`
 }
 
 // zeroRegionInfo is a RegionInfo whose fields are known zero values, as an unset RegionInfo was

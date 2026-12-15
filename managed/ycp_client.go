@@ -233,13 +233,20 @@ type ampEndpointSpec struct {
 	// A pointer so an emptied map is still sent, which clears it, while an omitted one is left
 	// alone: an update replaces the whole map.
 	PgSettings *map[string]string `json:"pg_settings,omitempty"`
+	// Pointers for the same reason: an update replaces each of these whole.
+	PageserverSettings        *map[string]interface{} `json:"pageserver_settings,omitempty"`
+	SafekeeperSettings        *map[string]interface{} `json:"safekeeper_settings,omitempty"`
+	Tolerations               *[]ampToleration        `json:"tolerations,omitempty"`
+	TopologySpreadConstraints *[]ampTopologySpread    `json:"topology_spread_constraints,omitempty"`
 }
 
 type ampBranchSpec struct {
 	ParentBranchID string             `json:"parent_branch_id,omitempty"`
 	ForkPointLsn   string             `json:"fork_point_lsn,omitempty"`
 	PgSettings     *map[string]string `json:"pg_settings,omitempty"`
-	Extensions     []string           `json:"extensions,omitempty"`
+	// A pointer so an emptied one is still sent, which resets the lease.
+	WriteTokenSettings *ampWriteTokenSettings `json:"write_token_settings,omitempty"`
+	Extensions         []string               `json:"extensions,omitempty"`
 }
 
 func ampClusterName(pool, cluster string) string {

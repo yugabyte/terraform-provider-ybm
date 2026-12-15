@@ -34,6 +34,10 @@ func (r *resourceAmpEndpoint) Schema(_ context.Context, _ resource.SchemaRequest
 			"where it needs none, a password on the read_write endpoint of a ybm_amp_branch is refused, since it would not be applied. " +
 			"A read_only endpoint takes none.")
 	attributes["pg_settings"] = ampPgSettingsAttribute("PostgreSQL settings of the endpoint, such as work_mem. A key set here overrides the same key in its branch's settings.")
+	attributes["pageserver_settings"] = ampDaemonSettingsAttribute("pageserver")
+	attributes["safekeeper_settings"] = ampDaemonSettingsAttribute("safekeeper")
+	attributes["tolerations"] = ampTolerationsAttribute()
+	attributes["topology_spread_constraints"] = ampTopologySpreadAttribute()
 	attributes["branch_name"] = schema.StringAttribute{
 		Description:   "The name of the branch the endpoint serves. Defaults to main. Changing it forces a new endpoint.",
 		Optional:      true,
@@ -84,6 +88,7 @@ func (r resourceAmpEndpoint) ModifyPlan(ctx context.Context, req resource.Modify
 	}
 	resp.Diagnostics.Append(checkAmpParentPlan(ctx, req.Plan)...)
 	resp.Diagnostics.Append(checkAmpByocAccountPlan(ctx, r.p, req)...)
+	resp.Diagnostics.Append(checkAmpSchedulingPlan(ctx, req)...)
 	// role defaults to read_only, so an unset one is not known in the plan.
 	var role types.String
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("role"), &role)...)
@@ -338,6 +343,10 @@ func resourceAmpEndpointRead(ctx context.Context, scope ampScope, prior AmpEndpo
 		ConnectivityMode:      tfString(status.Config.ConnectivityMode),
 		AllowedCidrs:          stringsToTf(derefStrings(status.Config.AllowedCidrs), prior.AllowedCidrs),
 		PgSettings:            mapToTf(derefMap(status.Config.PgSettings), prior.PgSettings),
+		PageserverSettings:    ampDaemonToTf(status.Config.PageserverSettings, prior.PageserverSettings),
+		SafekeeperSettings:    ampDaemonToTf(status.Config.SafekeeperSettings, prior.SafekeeperSettings),
+		Tolerations:           ampTolerationsToTf(status.Config.Tolerations, prior.Tolerations),
+		TopologySpread:        ampTopologySpreadToTf(status.Config.TopologySpread, prior.TopologySpread),
 		EndpointID:            tfString(status.EndpointID),
 		State:                 tfString(status.State),
 		Host:                  tfString(status.Host),
@@ -355,11 +364,13 @@ func (r resourceAmpEndpoint) Read(ctx context.Context, req resource.ReadRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// An imported endpoint takes allowed_cidrs and pg_settings from the endpoint on its first read.
+	// An imported endpoint takes allowed_cidrs, its settings and its scheduling from the endpoint
+	// on its first read.
 	imported := ampImported(ctx, req.Private)
 	if imported {
 		state.AllowedCidrs = []types.String{}
-		state.PgSettings = ampEmptyMap()
+		state.PgSettings, state.PageserverSettings, state.SafekeeperSettings = ampEmptyMap(), ampEmptyMap(), ampEmptyMap()
+		state.Tolerations, state.TopologySpread = []AmpToleration{}, []AmpTopologySpread{}
 	}
 	accountId := state.AccountID.ValueString()
 	if accountId == "" {
@@ -385,6 +396,14 @@ func (r resourceAmpEndpoint) Read(ctx context.Context, req resource.ReadRequest,
 	if imported {
 		endpoint.AllowedCidrs = ampImportedStrings(endpoint.AllowedCidrs)
 		endpoint.PgSettings = ampImportedMap(endpoint.PgSettings)
+		endpoint.PageserverSettings = ampImportedMap(endpoint.PageserverSettings)
+		endpoint.SafekeeperSettings = ampImportedMap(endpoint.SafekeeperSettings)
+		if len(endpoint.Tolerations) == 0 {
+			endpoint.Tolerations = nil
+		}
+		if len(endpoint.TopologySpread) == 0 {
+			endpoint.TopologySpread = nil
+		}
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, ampImportedKey, nil)...)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &endpoint)...)
