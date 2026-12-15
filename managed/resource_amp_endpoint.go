@@ -84,6 +84,7 @@ func (r resourceAmpEndpoint) ModifyPlan(ctx context.Context, req resource.Modify
 	}
 	resp.Diagnostics.Append(checkAmpParentPlan(ctx, req.Plan)...)
 	resp.Diagnostics.Append(checkAmpByocAccountPlan(ctx, r.p, req)...)
+	resp.Diagnostics.Append(checkAmpSharedConnectivityPlan(ctx, req)...)
 	// role defaults to read_only, so an unset one is not known in the plan.
 	var role types.String
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("role"), &role)...)

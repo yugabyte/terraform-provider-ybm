@@ -57,6 +57,8 @@ type fakeYcp struct {
 	noVersions bool
 	// noSharedClusters makes the account one for BYOC clusters, which is refused the shared routes.
 	noSharedClusters bool
+	// noByocEnvironments makes the account one for shared clusters, which is refused the BYOC routes.
+	noByocEnvironments bool
 	// observedHook, when set, changes what a read reports, with the lock held: a test makes a
 	// resource report what AMP would, such as an error that is retried.
 	observedHook func(observed []ampObserved)
@@ -433,6 +435,8 @@ func (f *fakeYcp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.fail(w, &ycpError{StatusCode: http.StatusForbidden, Message: "Operation is not available for this account"})
 	case route == "/clusters":
 		f.serveManaged(w, r, body)
+	case strings.HasPrefix(route, "/environments") && f.noByocEnvironments:
+		f.fail(w, &ycpError{StatusCode: http.StatusForbidden, Message: "Operation is not available for this account"})
 	case route == "/environments" && r.Method == http.MethodPost:
 		var req struct {
 			Name      string `json:"name"`

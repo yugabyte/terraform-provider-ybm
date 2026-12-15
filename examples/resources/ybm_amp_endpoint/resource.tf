@@ -5,6 +5,9 @@ resource "ybm_amp_endpoint" "primary" {
   endpoint_name = "primary"
   role          = "read_write"
 
+  # An endpoint of a shared cluster is public: nlb_external or ingress_external
+  connectivity_mode = "nlb_external"
+
   credentials = {
     password = var.pg_password # 8 to 128 printable ASCII characters
   }
@@ -14,9 +17,10 @@ resource "ybm_amp_endpoint" "primary" {
 resource "ybm_amp_endpoint" "replica" {
   cluster_name  = ybm_amp_cluster.example.cluster_name
   cluster_id    = ybm_amp_cluster.example.cluster_id
-  endpoint_name = "replica"
-  cpu           = "2"
-  memory        = "16Gi"
+  endpoint_name     = "replica"
+  connectivity_mode = "nlb_external"
+  cpu               = "2"
+  memory            = "16Gi"
 }
 
 # The read-write endpoint of a branch, which uses the cluster's password
@@ -26,8 +30,8 @@ resource "ybm_amp_endpoint" "dev" {
   branch_name       = ybm_amp_branch.dev.branch_name
   endpoint_name     = "rw"
   role              = "read_write"
-  connectivity_mode = "nlb_internal"
-  allowed_cidrs     = ["10.0.0.0/16"]
+  connectivity_mode = "ingress_external"
+  allowed_cidrs     = ["203.0.113.0/24"]
 
   # Overrides the branch's settings for this endpoint
   pg_settings = {

@@ -23,15 +23,17 @@ resource "ybm_amp_endpoint" "primary" {
   endpoint_name = "primary"
   role          = "read_write"
 
+  # An endpoint of a shared cluster is public: nlb_external or ingress_external
+  connectivity_mode = "nlb_external"
+
   credentials = {
     password = var.pg_password # 8 to 128 printable ASCII characters
   }
 
   # Optional
-  cpu               = "2"
-  memory            = "16Gi" # at least 8Gi per vCPU
-  connectivity_mode = "nlb_internal"
-  allowed_cidrs     = ["10.0.0.0/16"]
+  cpu           = "2"
+  memory        = "16Gi" # at least 8Gi per vCPU
+  allowed_cidrs = ["203.0.113.0/24"]
 }
 
 output "connection" {

@@ -173,20 +173,20 @@ func TestAeonPgClusterLifecycle(t *testing.T) {
 
 	// The read-write endpoint on main is an ordinary endpoint resource.
 	primaryConfig := map[string]interface{}{
-		"cluster_name": "orders", "cluster_id": attrString(t, cluster, "cluster_id"), "endpoint_name": "primary", "role": "read_write",
+		"cluster_name": "orders", "cluster_id": attrString(t, cluster, "cluster_id"), "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write",
 		"credentials": creds("S3cretPassw0rd"), "pg_settings": map[string]string{"work_mem": "64MB"},
 	}
 	primary := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, primaryConfig)
 	for attr, want := range map[string]string{
 		"host": "primary.amp.example.com", "port": "5432", "state": "ready", "username": "cloud_admin", "database": "postgres",
-		"cpu": "2", "memory": "16384Mi", "connectivity_mode": "cluster_ip", "branch_name": "main",
+		"cpu": "2", "memory": "16384Mi", "connectivity_mode": "nlb_external", "branch_name": "main",
 	} {
 		if got := attrString(t, primary, attr); got != want {
 			t.Errorf("%s = %q, want %q", attr, got, want)
 		}
 	}
 	spec := managedSpec(t, h, "us-east-1", ampKindEndpoint, pool+"/orders/main/primary")
-	if fmt.Sprint(spec) != "map[password:S3cretPassw0rd pg_settings:map[work_mem:64MB] role:read_write]" {
+	if fmt.Sprint(spec) != "map[connectivity:map[mode:nlb_external] password:S3cretPassw0rd pg_settings:map[work_mem:64MB] role:read_write]" {
 		t.Errorf("endpoint spec = %v", spec)
 	}
 	requirePlanNoop(t, h, "ybm_amp_endpoint", h.read("ybm_amp_endpoint", primary), primaryConfig)
@@ -297,7 +297,7 @@ func TestAeonPgClusterLifecycle(t *testing.T) {
 
 func TestAeonPgInvalidConfigurationFailsAtPlanTime(t *testing.T) {
 	h := newTfHarness(t)
-	endpoint := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("S3cretPassw0rd")}
+	endpoint := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("S3cretPassw0rd")}
 
 	requirePlanError(t, h, "ybm_amp_endpoint", tftypes.Value{}, withAttrs(endpoint, map[string]interface{}{"suspend_timeout_seconds": 300}), "cannot suspend")
 	requirePlanError(t, h, "ybm_amp_endpoint", tftypes.Value{}, withAttrs(endpoint, map[string]interface{}{
@@ -348,7 +348,7 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 	// A branch is forked from its parent's read_write endpoint, which on main also sets the
 	// cluster's password.
 	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
-		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+		"cluster_name": "orders", "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("Password123#"),
 	})
 	branchConfig := map[string]interface{}{
 		"cluster_name": "orders",
@@ -426,7 +426,7 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 
 	// A read-only replica of main, and the read-write endpoint of dev, which inherits the cluster's
 	// password and so takes none.
-	replicaConfig := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "replica", "cpu": "1", "connectivity_mode": "nlb_internal",
+	replicaConfig := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "replica", "cpu": "1", "connectivity_mode": "nlb_external",
 		"allowed_cidrs": []string{}}
 	replica := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, replicaConfig)
 	if attrString(t, replica, "role") != "read_only" || attrString(t, replica, "branch_name") != "main" ||
@@ -441,7 +441,7 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 	replicaConfig["allowed_cidrs"] = []string{"10.0.0.0/16", "10.1.0.0/16"}
 	replica = mustApply(t, h, "ybm_amp_endpoint", replica, replicaConfig)
 	spec = managedSpec(t, h, "us-east-1", ampKindEndpoint, pool+"/orders/main/replica")
-	if fmt.Sprint(spec["resources"]) != "map[cpu:2 memory:32Gi]" || fmt.Sprint(spec["connectivity"]) != "map[allowed_cidrs:[10.0.0.0/16 10.1.0.0/16] mode:nlb_internal]" {
+	if fmt.Sprint(spec["resources"]) != "map[cpu:2 memory:32Gi]" || fmt.Sprint(spec["connectivity"]) != "map[allowed_cidrs:[10.0.0.0/16 10.1.0.0/16] mode:nlb_external]" {
 		t.Errorf("replica spec = %v", spec)
 	}
 	requirePlanNoop(t, h, "ybm_amp_endpoint", replica, withAttrs(replicaConfig, map[string]interface{}{"allowed_cidrs": []string{"10.1.0.0/16", "10.0.0.0/16"}}))
@@ -456,23 +456,56 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 		t.Error("an endpoint with an invalid CIDR block was declared")
 	}
 
-	// An endpoint reachable only inside its Kubernetes cluster takes no allowed CIDRs. AMP refuses
-	// them only after the endpoint is declared, so it is refused at plan time: for a new endpoint
-	// that asks for cluster_ip, and for an existing one that has it, whether it asked for it or not.
-	internalConfig := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "internal", "connectivity_mode": "cluster_ip"}
+	// An endpoint of a shared cluster runs in the service's own network, so it must ask for a public
+	// mode: one left to the service would be cluster_ip.
+	sharedReplica := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "private"}
+	requirePlanError(t, h, "ybm_amp_endpoint", tftypes.Value{}, sharedReplica, "Missing connectivity_mode")
+	for _, mode := range []string{"cluster_ip", "nlb_internal", "ingress_internal"} {
+		requirePlanError(t, h, "ybm_amp_endpoint", tftypes.Value{}, withAttrs(sharedReplica, map[string]interface{}{"connectivity_mode": mode}),
+			"connectivity_mode "+mode+" is not available on a shared cluster")
+		// Changing an existing endpoint to it is refused too, before the replacement it would force.
+		requirePlanError(t, h, "ybm_amp_endpoint", replica, withAttrs(replicaConfig, map[string]interface{}{"connectivity_mode": mode}),
+			"connectivity_mode "+mode+" is not available on a shared cluster")
+	}
+	if p := h.plan("ybm_amp_endpoint", tftypes.NewValue(h.resourceType("ybm_amp_endpoint"), nil),
+		withAttrs(sharedReplica, map[string]interface{}{"connectivity_mode": "ingress_external"})); hasErrors(p.diags) {
+		t.Errorf("an ingress_external endpoint of a shared cluster was refused: %s", diagText(p.diags))
+	}
+	// An endpoint the service made cluster_ip before this check is left as it is.
+	spec = managedSpec(t, h, "us-east-1", ampKindEndpoint, pool+"/orders/main/replica")
+	delete(spec, "connectivity")
+	setManagedSpec(h, "us-east-1", ampKindEndpoint, pool+"/orders/main/replica", spec)
+	legacy := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "replica", "cpu": "2", "memory": "32Gi"}
+	if state := h.read("ybm_amp_endpoint", replica); attrString(t, state, "connectivity_mode") != "cluster_ip" {
+		t.Errorf("connectivity_mode read = %s", attrString(t, state, "connectivity_mode"))
+	} else if p := h.plan("ybm_amp_endpoint", state, legacy); hasErrors(p.diags) {
+		t.Errorf("an existing cluster_ip endpoint of a shared cluster was refused: %s", diagText(p.diags))
+	}
+	spec["connectivity"] = map[string]interface{}{"mode": "nlb_external", "allowed_cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}}
+	setManagedSpec(h, "us-east-1", ampKindEndpoint, pool+"/orders/main/replica", spec)
+
+	// An endpoint reachable only inside its Kubernetes cluster, as one of a BYOC cluster may be,
+	// takes no allowed CIDRs. AMP refuses them only after the endpoint is declared, so it is refused
+	// at plan time: for a new endpoint that asks for cluster_ip, and for an existing one that has
+	// it, whether it asked for it or not.
+	h.fake.addByocEnv("acme", "READY")
+	mustApply(t, h, "ybm_amp_byoc_storage_pool", tftypes.Value{}, map[string]interface{}{"environment_id": "acme", "name": "payments"})
+	mustApply(t, h, "ybm_amp_byoc_cluster", tftypes.Value{}, map[string]interface{}{"environment_id": "acme", "storage_pool": "payments", "cluster_name": "orders"})
+	byocEndpoint := map[string]interface{}{"environment_id": "acme", "storage_pool": "payments", "cluster_name": "orders", "endpoint_name": "internal"}
+	internalConfig := withAttrs(byocEndpoint, map[string]interface{}{"connectivity_mode": "cluster_ip"})
 	withCidrs := map[string]interface{}{"allowed_cidrs": []string{"10.0.0.0/16"}}
 	if _, diags := h.apply("ybm_amp_endpoint", tftypes.Value{}, withAttrs(internalConfig, withCidrs)); !strings.Contains(diagText(diags), "allowed_cidrs does not apply to connectivity_mode cluster_ip") {
 		t.Errorf("a cluster_ip endpoint with allowed CIDRs: %s", diagText(diags))
 	}
-	if managedDeclared(h, "us-east-1", ampKindEndpoint, pool+"/orders/main/internal") {
+	if _, declared := byocSpec(t, h, "acme", ampKindEndpoint, "payments/orders/main/internal"); declared {
 		t.Error("a cluster_ip endpoint with allowed CIDRs was declared")
 	}
 	// A new endpoint that leaves the mode to the service is not checked at plan time, since the mode
 	// is not known there. AMP's own refusal fails the apply.
-	if _, diags := h.apply("ybm_amp_endpoint", tftypes.Value{}, withAttrs(withCidrs, map[string]interface{}{"cluster_name": "orders", "endpoint_name": "defaulted"})); !strings.Contains(diagText(diags), "connectivity.allowed_cidrs does not apply to cluster_ip") {
+	if _, diags := h.apply("ybm_amp_endpoint", tftypes.Value{}, withAttrs(withCidrs, withAttrs(byocEndpoint, map[string]interface{}{"endpoint_name": "defaulted"}))); !strings.Contains(diagText(diags), "connectivity.allowed_cidrs does not apply to cluster_ip") {
 		t.Errorf("an endpoint with allowed CIDRs and the default mode: %s", diagText(diags))
 	}
-	for _, config := range []map[string]interface{}{internalConfig, {"cluster_name": "orders", "endpoint_name": "internal"}} {
+	for _, config := range []map[string]interface{}{internalConfig, byocEndpoint} {
 		internal := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, config)
 		if attrString(t, internal, "connectivity_mode") != "cluster_ip" {
 			t.Fatalf("connectivity_mode = %s", attrString(t, internal, "connectivity_mode"))
@@ -487,7 +520,7 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 		}
 	}
 
-	rwConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "dev", "endpoint_name": "rw", "role": "read_write"}
+	rwConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "dev", "endpoint_name": "rw", "connectivity_mode": "nlb_external", "role": "read_write"}
 	rw := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, rwConfig)
 	if attrString(t, rw, "host") != "rw.amp.example.com" {
 		t.Errorf("rw = %v", rw)
@@ -933,7 +966,7 @@ func TestAmpChildOfAByocClusterNeedsItsEnvironment(t *testing.T) {
 	h.fake.mu.Unlock()
 	for name, config := range map[string]map[string]interface{}{
 		"ybm_amp_branch":   {"cluster_name": "orders", "branch_name": "dev"},
-		"ybm_amp_endpoint": {"cluster_name": "orders", "endpoint_name": "replica"},
+		"ybm_amp_endpoint": {"cluster_name": "orders", "endpoint_name": "replica", "connectivity_mode": "nlb_external"},
 	} {
 		p := h.plan(name, tftypes.NewValue(h.resourceType(name), nil), config)
 		if !strings.Contains(diagText(p.diags), "Missing environment_id") || !strings.Contains(diagText(p.diags), "HTTP 403: Operation is not available for this account") ||
@@ -959,6 +992,38 @@ func TestAmpByocAccountCheckOnASharedAccount(t *testing.T) {
 	config := map[string]interface{}{"cluster_name": "orders", "branch_name": "dev"}
 	if p := h.plan("ybm_amp_branch", tftypes.NewValue(h.resourceType("ybm_amp_branch"), nil), config); strings.Contains(diagText(p.diags), "Missing environment_id") {
 		t.Errorf("shared account: %s", diagText(p.diags))
+	}
+}
+
+// environment_id and storage_pool place a branch or endpoint in a BYOC environment, which an
+// account for shared clusters is refused. Both then fail at plan time, with what to remove.
+func TestAmpChildOfASharedClusterTakesNoEnvironment(t *testing.T) {
+	h := newTfHarness(t)
+	h.fake.mu.Lock()
+	h.fake.noByocEnvironments = true
+	h.fake.mu.Unlock()
+	for name, config := range map[string]map[string]interface{}{
+		"ybm_amp_branch":   {"cluster_name": "orders", "branch_name": "dev"},
+		"ybm_amp_endpoint": {"cluster_name": "orders", "endpoint_name": "replica", "connectivity_mode": "nlb_external"},
+	} {
+		byoc := withAttrs(config, map[string]interface{}{"environment_id": "acme", "storage_pool": "payments"})
+		p := h.plan(name, tftypes.NewValue(h.resourceType(name), nil), byoc)
+		if !strings.Contains(diagText(p.diags), "Only for BYOC clusters") || !strings.Contains(diagText(p.diags), "HTTP 403: Operation is not available for this account") ||
+			!strings.Contains(diagText(p.diags), "remove environment_id and storage_pool") {
+			t.Errorf("%s with environment_id on a shared account: plan %s", name, diagText(p.diags))
+		}
+		for _, d := range p.diags {
+			if d.Attribute == nil || d.Attribute.String() != tftypes.NewAttributePath().WithAttributeName("environment_id").String() {
+				t.Errorf("%s: the error is not on environment_id: %v", name, d.Attribute)
+			}
+		}
+		// Without them the check makes way, and one not known yet is left to the apply.
+		if p := h.plan(name, tftypes.NewValue(h.resourceType(name), nil), config); strings.Contains(diagText(p.diags), "Only for BYOC clusters") {
+			t.Errorf("%s without environment_id: %s", name, diagText(p.diags))
+		}
+		if p := h.plan(name, tftypes.NewValue(h.resourceType(name), nil), withAttrs(byoc, map[string]interface{}{"environment_id": unknown{}})); hasErrors(p.diags) {
+			t.Errorf("%s with an environment_id not known yet: %s", name, diagText(p.diags))
+		}
 	}
 }
 
@@ -1039,7 +1104,7 @@ func TestAmpBranchWaitsForItsParentsWriter(t *testing.T) {
 	writerUp = time.Now().Add(ampParentWriterGrace + time.Second)
 	h.fake.mu.Unlock()
 	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
-		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+		"cluster_name": "orders", "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("Password123#"),
 	})
 	select {
 	case diags := <-done:
@@ -1215,7 +1280,7 @@ func TestAmpExtensionsAMPAddedAreKept(t *testing.T) {
 			fork = withAttrs(fork, map[string]interface{}{"environment_id": "acme", "storage_pool": "payments"})
 		}
 		// A fork waits for main's read_write endpoint, which gives the cluster its password.
-		writer := withAttrs(fork, map[string]interface{}{"endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#")})
+		writer := withAttrs(fork, map[string]interface{}{"endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("Password123#")})
 		delete(writer, "branch_name")
 		delete(writer, "extensions")
 		mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, writer)
@@ -1235,7 +1300,7 @@ func TestAmpExtensionsAMPAddedAreKept(t *testing.T) {
 	// A fork's extensions from its parent, with ones configured on top.
 	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1", "main_branch.extensions": []string{"vector"}})
 	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
-		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+		"cluster_name": "orders", "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("Password123#"),
 	})
 	branchSpec := func(branch string) map[string]interface{} {
 		return managedSpec(t, h, "us-east-1", ampKindBranch, testAccountID+"/orders/"+branch)
@@ -1335,7 +1400,7 @@ func TestAmpWriterPasswordIsTheClusters(t *testing.T) {
 			}
 			return managedDeclared(h, "us-east-1", ampKindEndpoint, testAccountID+"/orders/"+endpoint)
 		}
-		primaryConfig := withAttrs(parent, map[string]interface{}{"endpoint_name": "primary", "role": "read_write"})
+		primaryConfig := withAttrs(parent, map[string]interface{}{"endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write"})
 
 		// The cluster has no password yet, so the read_write endpoint on main must set it.
 		requirePlanError(t, h, "ybm_amp_endpoint", tftypes.Value{}, primaryConfig, "Password required")
@@ -1352,7 +1417,7 @@ func TestAmpWriterPasswordIsTheClusters(t *testing.T) {
 		}
 
 		// A branch shares the cluster's password, so another one on its endpoint is refused.
-		devConfig := withAttrs(parent, map[string]interface{}{"branch_name": "dev", "endpoint_name": "rw", "role": "read_write"})
+		devConfig := withAttrs(parent, map[string]interface{}{"branch_name": "dev", "endpoint_name": "rw", "connectivity_mode": "nlb_external", "role": "read_write"})
 		// Until the branch exists there is nothing to go by, so the plan says nothing.
 		if p := h.plan("ybm_amp_endpoint", tftypes.NewValue(h.resourceType("ybm_amp_endpoint"), nil),
 			withAttrs(devConfig, map[string]interface{}{"credentials": creds("Password#123")})); len(p.diags) != 0 {
@@ -1404,10 +1469,10 @@ func TestAmpWriterPasswordFollowsWhatTheBranchReports(t *testing.T) {
 	h := newTfHarness(t)
 	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1"})
 	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
-		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+		"cluster_name": "orders", "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("Password123#"),
 	})
 	mustApply(t, h, "ybm_amp_branch", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "branch_name": "dev"})
-	devConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "dev", "endpoint_name": "rw", "role": "read_write"}
+	devConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "dev", "endpoint_name": "rw", "connectivity_mode": "nlb_external", "role": "read_write"}
 
 	h.fake.mu.Lock()
 	h.fake.passwordOnEveryWriter = true
@@ -1552,7 +1617,7 @@ func TestAmpEndpointImportReadsCidrsAndSettings(t *testing.T) {
 	h := newTfHarness(t)
 	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1"})
 	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
-		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+		"cluster_name": "orders", "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("Password123#"),
 	})
 	config := map[string]interface{}{
 		"cluster_name": "orders", "endpoint_name": "replica", "connectivity_mode": "nlb_external",
@@ -1575,7 +1640,7 @@ func TestAmpEndpointImportReadsCidrsAndSettings(t *testing.T) {
 	requirePlanNoop(t, h, "ybm_amp_endpoint", h.read("ybm_amp_endpoint", imported), config)
 
 	// An endpoint with neither imports with neither, like a configuration that sets neither.
-	bare := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "bare"}
+	bare := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "bare", "connectivity_mode": "nlb_external"}
 	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, bare)
 	imported = h.importState("ybm_amp_endpoint", "orders/main/bare")
 	if got, settings := attrStrings(t, imported, "allowed_cidrs"), attrStringMap(t, imported, "pg_settings"); got != nil || settings != nil {
@@ -1602,7 +1667,7 @@ func TestAmpImportReadsSettingsAndExtensions(t *testing.T) {
 	requirePlanNoop(t, h, "ybm_amp_cluster", cluster, clusterConfig)
 
 	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
-		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+		"cluster_name": "orders", "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("Password123#"),
 	})
 	branchConfig := map[string]interface{}{"cluster_name": "orders", "branch_name": "dev",
 		"pg_settings": map[string]string{"statement_timeout": "60s"}, "extensions": []string{"postgis", "vector"}}
