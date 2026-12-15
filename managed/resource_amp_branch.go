@@ -174,24 +174,30 @@ func (f ampForkParent) needsWriter(forkPointGiven bool) bool {
 
 // noWriterError says what a fork of a parent without a read_write endpoint needs.
 func (f ampForkParent) noWriterError(clusterName, parent string) error {
+	hint := ampParentEndpointHint(parent)
 	if f.needsPassword {
 		return fmt.Errorf("branch %s of cluster %s has no read_write endpoint, so the cluster has no password yet, "+
-			"and AMP does not fork a branch without one. %s", parent, clusterName, ampParentEndpointHint(parent))
+			"and AMP does not fork a branch without one. Create %s", parent, clusterName, hint)
 	}
 	if !f.exists {
 		return fmt.Errorf("branch %s of cluster %s does not exist yet, so it has no read_write endpoint, which AMP forks a branch from. "+
-			"If this configuration creates them: %s", parent, clusterName, ampParentEndpointHint(parent))
+			"If this configuration creates it, create %s", parent, clusterName, hint)
 	}
-	hint := ampParentEndpointHint(parent) + " For a fork at a given point, set fork_point_lsn instead."
-	return fmt.Errorf("branch %s of cluster %s has no read_write endpoint, which AMP reads the fork point from. %s", parent, clusterName, hint)
+	return fmt.Errorf("branch %s of cluster %s has no read_write endpoint, which AMP reads the fork point from. "+
+		"Create %s For a fork at a given point, set fork_point_lsn instead.", parent, clusterName, hint)
 }
 
-// ampParentEndpointHint says how a configuration gives a new branch its parent's read_write
-// endpoint. Terraform creates a branch and its parent's endpoint in any order unless the branch
-// refers to the endpoint, and the provider cannot see the endpoint in the configuration otherwise.
+// ampParentEndpointHint is the rest of a sentence that says how a configuration gives a new
+// branch its parent's read_write endpoint. Terraform creates a branch and its parent's endpoint
+// in any order unless the branch refers to the endpoint, and the provider cannot see the endpoint
+// in the configuration otherwise. Only main's first read_write endpoint needs a password.
 func ampParentEndpointHint(parent string) string {
-	return fmt.Sprintf("Create a read_write ybm_amp_endpoint on %s, with a password if it is the cluster's first, "+
-		"and set parent_endpoint_id of this branch to its endpoint_id, so that the branch is created after it.", parent)
+	password := ""
+	if parent == ampDefaultBranch {
+		password = ", with a password if it is the cluster's first,"
+	}
+	return fmt.Sprintf("a read_write ybm_amp_endpoint on %s%s and set parent_endpoint_id of this branch to its endpoint_id, "+
+		"so that the branch is created after it.", parent, password)
 }
 
 // checkAmpParentEndpointID returns an error when id is not the ID of the read_write endpoint of
