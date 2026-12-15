@@ -15,8 +15,8 @@ resource "ybm_amp_endpoint" "primary" {
 
 # A read-only replica of main
 resource "ybm_amp_endpoint" "replica" {
-  cluster_name  = ybm_amp_cluster.example.cluster_name
-  cluster_id    = ybm_amp_cluster.example.cluster_id
+  cluster_name      = ybm_amp_cluster.example.cluster_name
+  cluster_id        = ybm_amp_cluster.example.cluster_id
   endpoint_name     = "replica"
   connectivity_mode = "nlb_external"
   cpu               = "2"
