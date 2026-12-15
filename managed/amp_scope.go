@@ -310,10 +310,16 @@ func ampResourceProgress(desired []ampResource, observed []ampObserved, kind, na
 	if kind == ampKindEndpoint && o.Attrs["address"] == "" {
 		return false, fmt.Sprintf("%s %s has no address yet", kind, name), nil
 	}
-	// generation is omitted while 0, and applied_generation only appears once the controller has
-	// echoed one back, so the comparison applies only when both are present.
+	// generation is omitted while 0, which a resource is when it is created, and goes up with every
+	// change to its spec. The controller stamps applied_generation only once it has applied a change,
+	// so a new resource has none: until the first change is applied, it is still ready from its
+	// creation. A resource at a generation above 0 has converged only once applied_generation says so.
 	if d, ok := findAmpDesired(desired, kind, name); ok && d.Generation > 0 {
-		if applied, ok := o.Attrs["applied_generation"]; ok && applied != fmt.Sprint(d.Generation) {
+		switch applied := o.Attrs["applied_generation"]; applied {
+		case fmt.Sprint(d.Generation):
+		case "":
+			return false, fmt.Sprintf("%s %s has not applied generation %d yet", kind, name, d.Generation), nil
+		default:
 			return false, fmt.Sprintf("%s %s has applied generation %s of %d", kind, name, applied, d.Generation), nil
 		}
 	}

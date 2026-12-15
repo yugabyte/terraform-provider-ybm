@@ -94,7 +94,7 @@ func (f *fakeYcp) addByocPool(env, pool string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.byoc[env].desired = append(f.byoc[env].desired, ampResource{Kind: ampKindStoragePool, Name: pool,
-		Spec: mustMarshal(ampStoragePoolSpec{OwnerUserID: testAccountID}), Generation: 1})
+		Spec: mustMarshal(ampStoragePoolSpec{OwnerUserID: testAccountID})})
 }
 
 // fakeDesiredVersion is the concurrency token of a desired state: like YCP's, a hash of the rows, so
@@ -118,14 +118,14 @@ func fakeID(name string) string {
 	return "id-" + strings.ReplaceAll(name, "/", "-")
 }
 
-// bumpGenerations sets each resource's generation the way YCP does: 1 when it appears, +1 when
+// bumpGenerations sets each resource's generation the way YCP does: 0 when it appears, +1 when
 // its spec changes.
 func bumpGenerations(before, after []ampResource) {
 	for i := range after {
 		prev, ok := findAmpDesired(before, after[i].Kind, after[i].Name)
 		switch {
 		case !ok:
-			after[i].Generation = 1
+			after[i].Generation = 0
 		case !bytes.Equal(prev.Spec, after[i].Spec):
 			after[i].Generation = prev.Generation + 1
 		default:
@@ -139,7 +139,11 @@ func bumpGenerations(before, after []ampResource) {
 func fakeObserved(desired []ampResource) []ampObserved {
 	var observed []ampObserved
 	for _, r := range desired {
-		attrs := map[string]string{"id": fakeID(r.Name), "applied_generation": strconv.FormatInt(r.Generation, 10)}
+		attrs := map[string]string{"id": fakeID(r.Name)}
+		// Like the controller, which stamps applied_generation only once it has applied a change.
+		if r.Generation > 0 {
+			attrs["applied_generation"] = strconv.FormatInt(r.Generation, 10)
+		}
 		switch r.Kind {
 		case ampKindCluster:
 			var spec ampClusterSpec

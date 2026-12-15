@@ -353,6 +353,25 @@ func ampBranchNameByID(observed []ampObserved, clusterPath, id string) string {
 	return ""
 }
 
+// ampImportedForkExtensions are the extensions an imported fork reads into state: of those it has,
+// only the ones declared on it. The provider declares a fork's extensions only when its
+// configuration lists some, and then with those it inherited from its parent. So a fork whose
+// configuration lists none has none declared, and imports with none, rather than with every
+// extension it inherited, which its configuration would then plan to remove.
+func ampImportedForkExtensions(spec ampBranchSpec, has []string) []string {
+	declared := map[string]bool{}
+	for _, name := range spec.Extensions {
+		declared[strings.TrimSpace(name)] = true
+	}
+	var own []string
+	for _, name := range has {
+		if declared[name] {
+			own = append(own, name)
+		}
+	}
+	return own
+}
+
 func (r resourceAmpBranch) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	if !r.p.configured {
 		resp.Diagnostics.AddError(
@@ -465,6 +484,10 @@ func resourceAmpBranchRead(ctx context.Context, scope ampScope, clusterName, bra
 			return branch, true, fmt.Errorf("unable to parse the spec of branch %s: %v", branchName, err)
 		}
 	}
+	extensions := ampBranchExtensions(env, pool, clusterName, branchName, !ampBranchRefused(env, branchPath))
+	if ampTakesAllExtensions(prior.Extensions) {
+		extensions = ampImportedForkExtensions(spec, extensions)
+	}
 	branch = AmpBranch{
 		AccountID:     types.StringValue(scope.accountId),
 		EnvironmentID: optionalString(prior.EnvironmentID),
@@ -474,11 +497,10 @@ func resourceAmpBranchRead(ctx context.Context, scope ampScope, clusterName, bra
 		BranchName:    types.StringValue(branchName),
 		ForkPointLsn:  tfString(spec.ForkPointLsn),
 		PgSettings:    mapToTf(derefMap(spec.PgSettings), prior.PgSettings),
-		Extensions: stringsToTf(ampKeptExtensions(ampBranchExtensions(env, pool, clusterName, branchName, !ampBranchRefused(env, branchPath)),
-			prior.Extensions), prior.Extensions),
-		Ttl:          types.StringNull(),
-		ForceDestroy: prior.ForceDestroy,
-		State:        types.StringValue("creating"),
+		Extensions:    stringsToTf(ampKeptExtensions(extensions, prior.Extensions), prior.Extensions),
+		Ttl:           types.StringNull(),
+		ForceDestroy:  prior.ForceDestroy,
+		State:         types.StringValue("creating"),
 	}
 	if o, ok := findAmpObserved(env.Observed, ampKindBranch, branchPath); ok {
 		branch.BranchID = tfString(o.Attrs["id"])
@@ -516,7 +538,8 @@ func (r resourceAmpBranch) Read(ctx context.Context, req resource.ReadRequest, r
 		}
 	}
 	scope := newAmpScope(r.p.client, accountId, state.EnvironmentID.ValueString(), state.StoragePool.ValueString())
-	// Until its first apply, an imported branch takes its settings and all its extensions from AMP.
+	// Until its first apply, an imported branch takes its settings and the extensions declared on it
+	// from AMP (see ampImportedForkExtensions).
 	imported := ampImported(ctx, req.Private)
 	if imported {
 		state.PgSettings, state.Extensions = ampEmptyMap(), ampAllExtensions

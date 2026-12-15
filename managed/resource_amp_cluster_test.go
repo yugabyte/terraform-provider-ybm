@@ -176,7 +176,11 @@ func endpointObserved(state, address, applied string) ampObserved {
 
 func TestAmpResourceProgress(t *testing.T) {
 	endpoint := "p/c/main/primary"
-	desired := []ampResource{{Kind: ampKindEndpoint, Name: endpoint, Generation: 2}, {Kind: ampKindBranch, Name: "p/c/dev", Generation: 3}}
+	desired := []ampResource{
+		{Kind: ampKindEndpoint, Name: endpoint, Generation: 2},
+		{Kind: ampKindBranch, Name: "p/c/dev", Generation: 3},
+		{Kind: ampKindBranch, Name: "p/c/new"},
+	}
 	cases := []struct {
 		name     string
 		kind     string
@@ -190,11 +194,15 @@ func TestAmpResourceProgress(t *testing.T) {
 		{"ready without address", ampKindEndpoint, endpoint, []ampObserved{endpointObserved("ready", "", "2")}, false, false},
 		{"stale generation", ampKindEndpoint, endpoint, []ampObserved{endpointObserved("ready", "h:5432", "1")}, false, false},
 		{"converged", ampKindEndpoint, endpoint, []ampObserved{endpointObserved("ready", "h:5432", "2")}, true, false},
-		{"no applied generation yet", ampKindEndpoint, endpoint, []ampObserved{endpointObserved("ready", "h:5432", "")}, true, false},
+		// Still ready from its creation, before the agent has applied its first change.
+		{"first change not applied yet", ampKindEndpoint, endpoint, []ampObserved{endpointObserved("ready", "h:5432", "")}, false, false},
 		{"rejected endpoint", ampKindEndpoint, endpoint, []ampObserved{endpointObserved("rejected", "", "")}, false, true},
 		{"cluster drift", ampKindCluster, "p/c", []ampObserved{{Kind: ampKindCluster, ID: "cluster/p/c", State: "drift"}}, false, true},
 		{"branch needs no address", ampKindBranch, "p/c/dev", []ampObserved{{Kind: ampKindBranch, ID: "branch/p/c/dev", State: "ready", Attrs: map[string]string{"applied_generation": "3"}}}, true, false},
 		{"branch stale", ampKindBranch, "p/c/dev", []ampObserved{{Kind: ampKindBranch, ID: "branch/p/c/dev", State: "ready", Attrs: map[string]string{"applied_generation": "2"}}}, false, false},
+		{"branch first change not applied yet", ampKindBranch, "p/c/dev", []ampObserved{{Kind: ampKindBranch, ID: "branch/p/c/dev", State: "ready"}}, false, false},
+		// A new resource is at generation 0, with no applied_generation until its first change.
+		{"new branch", ampKindBranch, "p/c/new", []ampObserved{{Kind: ampKindBranch, ID: "branch/p/c/new", State: "ready"}}, true, false},
 	}
 	for _, tc := range cases {
 		done, waitingOn, err := ampResourceProgress(desired, tc.observed, tc.kind, tc.path)
