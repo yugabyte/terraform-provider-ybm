@@ -19,7 +19,7 @@ resource "ybm_cluster" "single_region_cluster" {
     {
       region    = "us-west1"
       num_nodes = 3
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     }
   ]

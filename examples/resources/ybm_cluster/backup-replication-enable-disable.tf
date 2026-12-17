@@ -22,7 +22,7 @@ resource "ybm_cluster" "cluster_with_backup_replication_disabled" {
     {
       region    = "us-west1"
       num_nodes = 3
-      vpc_id    = "example-vpc-id"
+      vpc_id    = ybm_vpc.example-vpc.vpc_id
       num_cores = 2
     }
   ]
@@ -67,7 +67,7 @@ resource "ybm_cluster" "cluster_with_backup_replication_enabled" {
     {
       region    = "us-west1"
       num_nodes = 3
-      vpc_id    = "example-vpc-id"
+      vpc_id    = ybm_vpc.example-vpc.vpc_id
       num_cores = 2
     }
   ]
@@ -115,7 +115,7 @@ resource "ybm_cluster" "cluster_without_backup_replication" {
     {
       region    = "us-west1"
       num_nodes = 3
-      vpc_id    = "example-vpc-id"
+      vpc_id    = ybm_vpc.example-vpc.vpc_id
       num_cores = 2
     }
   ]

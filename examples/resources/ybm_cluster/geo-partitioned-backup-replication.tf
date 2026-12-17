@@ -22,19 +22,19 @@ resource "ybm_cluster" "geo_partitioned_backup_replication" {
     {
       region    = "us-west1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id-1"
+      vpc_id    = ybm_vpc.example-vpc-1.vpc_id
       num_cores = 2
     },
     {
       region    = "asia-east1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id-2"
+      vpc_id    = ybm_vpc.example-vpc-2.vpc_id
       num_cores = 2
     },
     {
       region    = "europe-central2"
       num_nodes = 1
-      vpc_id    = "example-vpc-id-3"
+      vpc_id    = ybm_vpc.example-vpc-3.vpc_id
       num_cores = 2
     }
   ]

@@ -13,31 +13,31 @@ resource "ybm_cluster" "multi_region_cluster" {
     {
       region    = "us-west1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region    = "asia-east1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region    = "europe-central2"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region    = "us-east1"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region    = "us-west4"
       num_nodes = 1
-      vpc_id    = "example-vpc-id" #Optional
+      vpc_id    = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     }
 

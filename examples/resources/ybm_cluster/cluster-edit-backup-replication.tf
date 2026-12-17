@@ -18,7 +18,7 @@ resource "ybm_cluster" "single_region_backup_replication" {
       num_nodes                     = 1
       num_cores                     = 2
       disk_size_gb                  = 50
-      vpc_id                        = "example-vpc-id"
+      vpc_id                        = ybm_vpc.example-vpc.vpc_id
       public_access                 = true
       backup_replication_gcp_target = "single-region-backup-bucket"
     }
@@ -53,7 +53,7 @@ resource "ybm_cluster" "multi_region_sync_centralized_backup" {
       num_nodes                     = 1
       num_cores                     = 2
       disk_size_gb                  = 50
-      vpc_id                        = "example-vpc-id-1"
+      vpc_id                        = ybm_vpc.example-vpc-1.vpc_id
       public_access                 = true
       backup_replication_gcp_target = "central-backup-bucket" # Same for all regions
     },
@@ -62,7 +62,7 @@ resource "ybm_cluster" "multi_region_sync_centralized_backup" {
       num_nodes                     = 1
       num_cores                     = 2
       disk_size_gb                  = 50
-      vpc_id                        = "example-vpc-id-2"
+      vpc_id                        = ybm_vpc.example-vpc-2.vpc_id
       public_access                 = true
       backup_replication_gcp_target = "central-backup-bucket" # Same for all regions
     },
@@ -71,7 +71,7 @@ resource "ybm_cluster" "multi_region_sync_centralized_backup" {
       num_nodes                     = 1
       num_cores                     = 2
       disk_size_gb                  = 50
-      vpc_id                        = "example-vpc-id-3"
+      vpc_id                        = ybm_vpc.example-vpc-3.vpc_id
       public_access                 = true
       backup_replication_gcp_target = "central-backup-bucket" # Same for all regions
     }
@@ -106,7 +106,7 @@ resource "ybm_cluster" "multi_region_geo_region_specific_backup" {
       num_nodes                     = 1
       num_cores                     = 2
       disk_size_gb                  = 50
-      vpc_id                        = "example-vpc-id-1"
+      vpc_id                        = ybm_vpc.example-vpc-1.vpc_id
       public_access                 = true
       backup_replication_gcp_target = "us-west-backup-bucket" # Region-specific
     },
@@ -115,7 +115,7 @@ resource "ybm_cluster" "multi_region_geo_region_specific_backup" {
       num_nodes                     = 1
       num_cores                     = 2
       disk_size_gb                  = 50
-      vpc_id                        = "example-vpc-id-2"
+      vpc_id                        = ybm_vpc.example-vpc-2.vpc_id
       public_access                 = true
       backup_replication_gcp_target = "asia-east-backup-bucket" # Region-specific
     },
@@ -124,7 +124,7 @@ resource "ybm_cluster" "multi_region_geo_region_specific_backup" {
       num_nodes                     = 1
       num_cores                     = 2
       disk_size_gb                  = 50
-      vpc_id                        = "example-vpc-id-3"
+      vpc_id                        = ybm_vpc.example-vpc-3.vpc_id
       public_access                 = true
       backup_replication_gcp_target = "europe-central-backup-bucket" # Region-specific
     }
@@ -159,7 +159,7 @@ resource "ybm_cluster" "asymmetric_geo_mixed_backup" {
       num_nodes                     = 1
       num_cores                     = 2
       disk_size_gb                  = 50
-      vpc_id                        = "example-vpc-id-1"
+      vpc_id                        = ybm_vpc.example-vpc-1.vpc_id
       public_access                 = true
       backup_replication_gcp_target = "us-west-backup-bucket"
     },
@@ -168,7 +168,7 @@ resource "ybm_cluster" "asymmetric_geo_mixed_backup" {
       num_nodes                     = 1
       num_cores                     = 4
       disk_size_gb                  = 100
-      vpc_id                        = "example-vpc-id-2"
+      vpc_id                        = ybm_vpc.example-vpc-2.vpc_id
       public_access                 = true
       backup_replication_gcp_target = "us-central-backup-bucket"
     },
@@ -177,7 +177,7 @@ resource "ybm_cluster" "asymmetric_geo_mixed_backup" {
       num_nodes                     = 1
       num_cores                     = 4
       disk_size_gb                  = 100
-      vpc_id                        = "example-vpc-id-3"
+      vpc_id                        = ybm_vpc.example-vpc-3.vpc_id
       public_access                 = true
       backup_replication_gcp_target = "us-central-backup-bucket" # Same as us-central1
     }
