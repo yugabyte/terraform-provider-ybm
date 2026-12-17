@@ -965,8 +965,10 @@ func TestAmpChildOfAByocClusterNeedsItsEnvironment(t *testing.T) {
 	h.fake.noSharedClusters = true
 	h.fake.mu.Unlock()
 	for name, config := range map[string]map[string]interface{}{
-		"ybm_amp_branch":   {"cluster_name": "orders", "branch_name": "dev"},
-		"ybm_amp_endpoint": {"cluster_name": "orders", "endpoint_name": "replica", "connectivity_mode": "nlb_external"},
+		"ybm_amp_branch": {"cluster_name": "orders", "branch_name": "dev"},
+		// cluster_ip is fine on the BYOC cluster this endpoint is meant for, so the only error is
+		// the missing environment_id, not one that tells it to go public.
+		"ybm_amp_endpoint": {"cluster_name": "orders", "endpoint_name": "replica", "connectivity_mode": "cluster_ip"},
 	} {
 		p := h.plan(name, tftypes.NewValue(h.resourceType(name), nil), config)
 		if !strings.Contains(diagText(p.diags), "Missing environment_id") || !strings.Contains(diagText(p.diags), "HTTP 403: Operation is not available for this account") ||

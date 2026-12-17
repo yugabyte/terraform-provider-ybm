@@ -5,8 +5,10 @@ resource "ybm_amp_endpoint" "primary" {
   endpoint_name = "primary"
   role          = "read_write"
 
-  # An endpoint of a shared cluster is public: nlb_external or ingress_external
+  # An endpoint of a shared cluster is public: nlb_external or ingress_external.
+  # Without allowed_cidrs it accepts connections from any address.
   connectivity_mode = "nlb_external"
+  allowed_cidrs     = ["203.0.113.0/24"]
 
   credentials = {
     password = var.pg_password # 8 to 128 printable ASCII characters
@@ -19,6 +21,7 @@ resource "ybm_amp_endpoint" "replica" {
   cluster_id        = ybm_amp_cluster.example.cluster_id
   endpoint_name     = "replica"
   connectivity_mode = "nlb_external"
+  allowed_cidrs     = ["203.0.113.0/24"]
   cpu               = "2"
   memory            = "16Gi"
 }

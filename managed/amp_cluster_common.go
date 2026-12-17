@@ -238,7 +238,9 @@ func ampEndpointAttributes() map[string]schema.Attribute {
 			PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown(), stringplanmodifier.RequiresReplaceIfConfigured()},
 		},
 		"allowed_cidrs": schema.SetAttribute{
-			Description: "CIDR blocks allowed to connect to the endpoint, such as 203.0.113.0/24, or 203.0.113.4/32 for one address. Leave it unset to leave them as they are.",
+			Description: "CIDR blocks allowed to connect to the endpoint, such as 203.0.113.0/24, or 203.0.113.4/32 for one address. " +
+				"A public endpoint, as every endpoint of a shared cluster is, accepts connections from any address without it, so set it on one. " +
+				"Leave it unset to leave them as they are.",
 			ElementType: types.StringType,
 			Optional:    true,
 			Validators:  []validator.Set{setvalidator.ValueStringsAre(ampCIDRValidator{})},
