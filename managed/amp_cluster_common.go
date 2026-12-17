@@ -61,6 +61,41 @@ const ampConnectivityClusterIP = "cluster_ip"
 
 var ampConnectivityModes = []string{ampConnectivityClusterIP, "ingress_internal", "ingress_external", "nlb_internal", "nlb_external"}
 
+// ampSharedConnectivityModes are the modes of an endpoint of a shared cluster. Such an endpoint
+// runs in the service's own network, so only a public one can be connected to: the service takes
+// cluster_ip and nlb_internal too, and gives an address that is reachable only inside that network.
+var ampSharedConnectivityModes = []string{"nlb_external", "ingress_external"}
+
+// checkAmpSharedConnectivityPlan refuses an endpoint of a shared cluster that would not be
+// reachable: one created without a connectivity_mode, which the service makes cluster_ip, or with
+// a mode other than a public one. An existing endpoint is checked only when its mode changes.
+func checkAmpSharedConnectivityPlan(ctx context.Context, req resource.ModifyPlanRequest) diag.Diagnostics {
+	var diags diag.Diagnostics
+	var environmentId, configured, prior types.String
+	if req.Config.GetAttribute(ctx, path.Root("environment_id"), &environmentId).HasError() || !environmentId.IsNull() {
+		return diags
+	}
+	if req.Config.GetAttribute(ctx, path.Root("connectivity_mode"), &configured).HasError() || configured.IsUnknown() {
+		return diags
+	}
+	exists := !req.State.Raw.IsNull()
+	if exists && (req.State.GetAttribute(ctx, path.Root("connectivity_mode"), &prior).HasError() || configured.IsNull() || configured.Equal(prior)) {
+		return diags
+	}
+	public := strings.Join(ampSharedConnectivityModes, " or ")
+	switch mode := configured.ValueString(); {
+	case configured.IsNull():
+		diags.AddAttributeError(path.Root("connectivity_mode"), "Missing connectivity_mode",
+			fmt.Sprintf("An endpoint of a shared cluster needs connectivity_mode set to %s. Left unset, the service makes it %s, "+
+				"which is reachable only inside the service's own network.", public, ampConnectivityClusterIP))
+	case mode != ampSharedConnectivityModes[0] && mode != ampSharedConnectivityModes[1]:
+		diags.AddAttributeError(path.Root("connectivity_mode"), "Not available on a shared cluster",
+			fmt.Sprintf("connectivity_mode %s is not available on a shared cluster: the endpoint would be reachable only inside the service's own network. Use %s.",
+				mode, public))
+	}
+	return diags
+}
+
 const ampSettingsManaged = "Leave it unset to leave the settings as they are, such as those a fork inherits from its parent; " +
 	"set it to {} to clear them. Removing a key resets the setting: an endpoint setting falls back to its branch's value, " +
 	"and a branch setting to the PostgreSQL default."
@@ -195,14 +230,17 @@ func ampEndpointAttributes() map[string]schema.Attribute {
 			Optional:    true,
 		},
 		"connectivity_mode": schema.StringAttribute{
-			Description:   "How the endpoint is exposed: " + strings.Join(ampConnectivityModes, ", ") + ". Defaults to the service's default. Changing it forces a replacement.",
+			Description: "How the endpoint is exposed: " + strings.Join(ampConnectivityModes, ", ") + ". An endpoint of a shared cluster must set it, to " +
+				strings.Join(ampSharedConnectivityModes, " or ") + ". For a BYOC cluster it defaults to the service's default. Changing it forces a replacement.",
 			Optional:      true,
 			Computed:      true,
 			Validators:    []validator.String{stringvalidator.OneOf(ampConnectivityModes...)},
 			PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown(), stringplanmodifier.RequiresReplaceIfConfigured()},
 		},
 		"allowed_cidrs": schema.SetAttribute{
-			Description: "CIDR blocks allowed to connect to the endpoint, such as 203.0.113.0/24, or 203.0.113.4/32 for one address. Leave it unset to leave them as they are.",
+			Description: "CIDR blocks allowed to connect to the endpoint, such as 203.0.113.0/24, or 203.0.113.4/32 for one address. " +
+				"A public endpoint, as every endpoint of a shared cluster is, accepts connections from any address without it, so set it on one. " +
+				"Leave it unset to leave them as they are.",
 			ElementType: types.StringType,
 			Optional:    true,
 			Validators:  []validator.Set{setvalidator.ValueStringsAre(ampCIDRValidator{})},

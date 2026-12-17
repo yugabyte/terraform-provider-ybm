@@ -727,21 +727,22 @@ type ByocEnvironment struct {
 }
 
 type AmpBranch struct {
-	AccountID     types.String   `tfsdk:"account_id"`
-	EnvironmentID types.String   `tfsdk:"environment_id"`
-	StoragePool   types.String   `tfsdk:"storage_pool"`
-	ClusterName   types.String   `tfsdk:"cluster_name"`
-	ClusterID     types.String   `tfsdk:"cluster_id"`
-	BranchName    types.String   `tfsdk:"branch_name"`
-	ParentBranch  types.String   `tfsdk:"parent_branch"`
-	ForkPointLsn  types.String   `tfsdk:"fork_point_lsn"`
-	PgSettings    types.Map      `tfsdk:"pg_settings"`
-	WriteLease    *AmpWriteLease `tfsdk:"write_lease"`
-	Extensions    []types.String `tfsdk:"extensions"`
-	Ttl           types.String   `tfsdk:"ttl"`
-	ForceDestroy  types.Bool     `tfsdk:"force_destroy"`
-	BranchID      types.String   `tfsdk:"branch_id"`
-	State         types.String   `tfsdk:"state"`
+	AccountID        types.String   `tfsdk:"account_id"`
+	EnvironmentID    types.String   `tfsdk:"environment_id"`
+	StoragePool      types.String   `tfsdk:"storage_pool"`
+	ClusterName      types.String   `tfsdk:"cluster_name"`
+	ClusterID        types.String   `tfsdk:"cluster_id"`
+	BranchName       types.String   `tfsdk:"branch_name"`
+	ParentBranch     types.String   `tfsdk:"parent_branch"`
+	ForkPointLsn     types.String   `tfsdk:"fork_point_lsn"`
+	ParentEndpointID types.String   `tfsdk:"parent_endpoint_id"`
+	PgSettings       types.Map      `tfsdk:"pg_settings"`
+	WriteLease       *AmpWriteLease `tfsdk:"write_lease"`
+	Extensions       []types.String `tfsdk:"extensions"`
+	Ttl              types.String   `tfsdk:"ttl"`
+	ForceDestroy     types.Bool     `tfsdk:"force_destroy"`
+	BranchID         types.String   `tfsdk:"branch_id"`
+	State            types.String   `tfsdk:"state"`
 }
 
 type AmpEndpoint struct {

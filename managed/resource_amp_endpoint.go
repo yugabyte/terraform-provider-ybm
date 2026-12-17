@@ -87,7 +87,13 @@ func (r resourceAmpEndpoint) ModifyPlan(ctx context.Context, req resource.Modify
 		return
 	}
 	resp.Diagnostics.Append(checkAmpParentPlan(ctx, req.Plan)...)
-	resp.Diagnostics.Append(checkAmpByocAccountPlan(ctx, r.p, req)...)
+	account := checkAmpByocAccountPlan(ctx, r.p, req)
+	resp.Diagnostics.Append(account...)
+	// An account refused here is one for BYOC clusters, whose endpoints take every mode: the
+	// endpoint only lacks its environment_id, and is not one of a shared cluster.
+	if !account.HasError() {
+		resp.Diagnostics.Append(checkAmpSharedConnectivityPlan(ctx, req)...)
+	}
 	resp.Diagnostics.Append(checkAmpSchedulingPlan(ctx, req)...)
 	// role defaults to read_only, so an unset one is not known in the plan.
 	var role types.String

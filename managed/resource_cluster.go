@@ -142,8 +142,9 @@ func (r *resourceCluster) Schema(_ context.Context, _ resource.SchemaRequest, re
 						},
 					},
 					"vpc_id": schema.StringAttribute{
-						Optional: true,
-						Computed: true,
+						Description: "The YugabyteDB Aeon ID of the VPC to deploy the region in, for example `ybm_vpc.<name>.vpc_id`. This is not the VPC ID assigned by the cloud provider. To identify the VPC by name, use vpc_name instead. You can't set both.",
+						Optional:    true,
+						Computed:    true,
 						Validators: []validator.String{
 							stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("vpc_name")),
 						},
@@ -152,8 +153,9 @@ func (r *resourceCluster) Schema(_ context.Context, _ resource.SchemaRequest, re
 						},
 					},
 					"vpc_name": schema.StringAttribute{
-						Optional: true,
-						Computed: true,
+						Description: "The YugabyteDB Aeon name of the VPC to deploy the region in, for example `ybm_vpc.<name>.name`. Alternative to vpc_id. You can't set both.",
+						Optional:    true,
+						Computed:    true,
 						Validators: []validator.String{
 							stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("vpc_id")),
 						},
@@ -457,11 +459,12 @@ func (r *resourceCluster) Schema(_ context.Context, _ resource.SchemaRequest, re
 			},
 		},
 		"backup_schedules": schema.ListNestedAttribute{
-			Optional: true,
+			Description: "The backup schedule of the cluster. Only one schedule is supported. When set, state, retention_period_in_days, and either cron_expression or time_interval_in_days are required.",
+			Optional:    true,
 			NestedObject: schema.NestedAttributeObject{
 				Attributes: map[string]schema.Attribute{
 					"state": schema.StringAttribute{
-						Description: "The state of the backup schedule. Used to pause or resume the backup schedule. Valid values are ACTIVE or PAUSED.",
+						Description: "The state of the backup schedule. Used to pause or resume the backup schedule. Valid values are ACTIVE or PAUSED. Required when backup_schedules is set.",
 						Computed:    true,
 						Optional:    true,
 						PlanModifiers: []planmodifier.String{
@@ -470,19 +473,19 @@ func (r *resourceCluster) Schema(_ context.Context, _ resource.SchemaRequest, re
 					},
 
 					"cron_expression": schema.StringAttribute{
-						Description: "The cron expression for the backup schedule",
+						Description: "The schedule of full backups, as a five-field UNIX cron expression (minute, hour, day of month, month, day of week) in UTC. For example, `0 2 * * 0` runs a full backup every Sunday at 02:00 UTC. Full backups must be 1 to 31 days apart. You can't set both cron_expression and time_interval_in_days.",
 						Computed:    true,
 						Optional:    true,
 					},
 
 					"time_interval_in_days": schema.Int64Attribute{
-						Description: "The time interval in days for the backup schedule.",
+						Description: "The number of days between full backups, from 1 to 31. You can't set both time_interval_in_days and cron_expression.",
 						Computed:    true,
 						Optional:    true,
 					},
 
 					"retention_period_in_days": schema.Int64Attribute{
-						Description: "The retention period of the backup schedule.",
+						Description: "The number of days to retain backups, up to 31. Required when backup_schedules is set.",
 						Computed:    true,
 						Optional:    true,
 						PlanModifiers: []planmodifier.Int64{
@@ -508,7 +511,7 @@ func (r *resourceCluster) Schema(_ context.Context, _ resource.SchemaRequest, re
 						},
 					},
 					"incremental_interval_in_mins": schema.Int64Attribute{
-						Description: "The time interval in minutes for the incremental backup schedule.",
+						Description: "The number of minutes between incremental backups, which run between the full backups set by cron_expression or time_interval_in_days. Must be at least 60 and shorter than the time between full backups. Omit it to take only full backups.",
 						Optional:    true,
 						Validators:  []validator.Int64{int64validator.AtLeast(60)},
 					},

@@ -22,7 +22,7 @@ resource "ybm_cluster" "single_region_backup_replication" {
     {
       region    = "us-west1"
       num_nodes = 3
-      vpc_id    = "example-vpc-id"
+      vpc_id    = ybm_vpc.example-vpc.vpc_id
       num_cores = 2
     }
   ]
