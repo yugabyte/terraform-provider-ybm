@@ -15,24 +15,24 @@ resource "ybm_cluster" "asymmetric_geo_partitioned_cluster" {
       region       = "us-west1"
       num_nodes    = 1
       num_cores    = 2
-      disk_size_gb = 50               #Optional
-      vpc_id       = "example-vpc-id" #Optional
+      disk_size_gb = 50                         #Optional
+      vpc_id       = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region       = "asia-east1"
       num_nodes    = 1
       num_cores    = 4
-      disk_size_gb = 100              #Optional
-      vpc_id       = "example-vpc-id" #Optional
+      disk_size_gb = 100                        #Optional
+      vpc_id       = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     },
     {
       region       = "europe-central2"
       num_nodes    = 1
       num_cores    = 4
-      disk_size_gb = 100              # Optional
-      vpc_id       = "example-vpc-id" #Optional
+      disk_size_gb = 100                        # Optional
+      vpc_id       = ybm_vpc.example-vpc.vpc_id #Optional
       #vpc_name = "example-vpc-name" #Optional You can also use the VPC Name in place of vpc_id
     }
   ]

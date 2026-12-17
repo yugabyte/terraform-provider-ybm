@@ -73,8 +73,10 @@ func checkAmpParentPlan(ctx context.Context, plan tfsdk.Plan) diag.Diagnostics {
 	return diags
 }
 
-// checkAmpByocAccountPlan refuses, at plan time, a new branch or endpoint without environment_id
-// whose account is refused the listing of its shared clusters, as an account for BYOC clusters is.
+// checkAmpByocAccountPlan refuses, at plan time, a new branch or endpoint that places itself in the
+// wrong kind of account: one without environment_id whose account is refused the listing of its
+// shared clusters, as an account for BYOC clusters is, and one with environment_id whose account
+// is refused the environment, as an account for shared clusters is.
 // The apply would fail on the same 403, with the same hint (see ampChildScope); this gives it
 // before anything is applied. A 403 has other causes too, so the error is a hint and carries the
 // service's message. The listing runs each time a new resource is planned, which Terraform does at
@@ -85,15 +87,26 @@ func checkAmpByocAccountPlan(ctx context.Context, p provider, req resource.Modif
 		return diags
 	}
 	var environmentId types.String
-	if req.Config.GetAttribute(ctx, path.Root("environment_id"), &environmentId).HasError() || !environmentId.IsNull() {
+	if req.Config.GetAttribute(ctx, path.Root("environment_id"), &environmentId).HasError() || environmentId.IsUnknown() {
 		return diags
 	}
 	accountId, ok, _ := getAccountId(ctx, p.client)
 	if !ok {
 		return diags
 	}
-	_, err := listAmpManagedResources(ctx, p.client, accountId)
 	var apiErr *ycpError
+	if !environmentId.IsNull() {
+		// The other way round: an account for shared clusters is refused the BYOC environments.
+		_, err := getByocEnvironment(ctx, p.client, accountId, environmentId.ValueString())
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+			diags.AddAttributeError(path.Root("environment_id"), "Only for BYOC clusters",
+				fmt.Sprintf("environment_id and storage_pool place the cluster in a BYOC environment, and reading environment %s was refused: %v. "+
+					"If the cluster is a shared one, as one created with ybm_amp_cluster, remove environment_id and storage_pool.",
+					environmentId.ValueString(), err))
+		}
+		return diags
+	}
+	_, err := listAmpManagedResources(ctx, p.client, accountId)
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
 		diags.AddAttributeError(path.Root("environment_id"), "Missing environment_id",
 			fmt.Sprintf("Without environment_id the cluster is looked for among the account's shared clusters, and "+
