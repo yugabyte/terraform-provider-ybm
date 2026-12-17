@@ -53,7 +53,7 @@ func TestAmpWriteLease(t *testing.T) {
 	requirePlanNoop(t, h, "ybm_amp_cluster", h.read("ybm_amp_cluster", cluster), removed)
 
 	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
-		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+		"cluster_name": "orders", "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("Password123#"),
 	})
 	branchLease := func() string {
 		return specJSON(managedSpec(t, h, "us-east-1", ampKindBranch, pool+"/orders/dev"), "write_token_settings")
@@ -117,7 +117,7 @@ func TestAmpEndpointDaemonSettings(t *testing.T) {
 	path := testAccountID + "/orders/main/primary"
 	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1"})
 	config := map[string]interface{}{
-		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"), "cpu": "2",
+		"cluster_name": "orders", "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("Password123#"), "cpu": "2",
 		"pageserver_settings": map[string]string{"tenant_config.pitr_interval": "1h", "max_size": "1.50", "eager": "true"},
 		"safekeeper_settings": map[string]string{"wal_backup": "false", "count": "3"},
 	}
@@ -184,7 +184,7 @@ func TestAmpEndpointDaemonSettings(t *testing.T) {
 	requirePlanNoop(t, h, "ybm_amp_endpoint", h.read("ybm_amp_endpoint", endpoint), config)
 
 	// An endpoint that never set them sends none, and leaves alone those set outside Terraform.
-	bare := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "replica"}
+	bare := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "replica", "connectivity_mode": "nlb_external"}
 	replica := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, bare)
 	replicaPath := testAccountID + "/orders/main/replica"
 	spec = managedSpec(t, h, "us-east-1", ampKindEndpoint, replicaPath)
@@ -206,7 +206,7 @@ func TestAmpEndpointRefusedSettingsArePutBack(t *testing.T) {
 	path := testAccountID + "/orders/main/primary"
 	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1"})
 	config := map[string]interface{}{
-		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"), "cpu": "2",
+		"cluster_name": "orders", "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("Password123#"), "cpu": "2",
 	}
 	endpoint := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, config)
 
@@ -400,7 +400,7 @@ func TestAmpEndpointScheduling(t *testing.T) {
 	}
 
 	// A shared cluster's endpoints run on nodes the service manages.
-	shared := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "replica"}
+	shared := map[string]interface{}{"cluster_name": "orders", "endpoint_name": "replica", "connectivity_mode": "nlb_external"}
 	requirePlanError(t, h, "ybm_amp_endpoint", tftypes.Value{},
 		withAttrs(shared, map[string]interface{}{"tolerations": tolerations(map[string]interface{}{"operator": "Exists"})}), "Only for BYOC clusters")
 	requirePlanError(t, h, "ybm_amp_endpoint", tftypes.Value{},
