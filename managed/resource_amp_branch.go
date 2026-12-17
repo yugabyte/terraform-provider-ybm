@@ -420,7 +420,7 @@ func optionalString(v types.String) types.String {
 func (r *resourceAmpBranch) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	attributes := ampParentAttributes(ampBranchFixed)
 	branchName := ampNameAttribute("The name of the branch. The default branch, main, is created with the cluster and cannot be managed here; " +
-		"set its settings with the cluster's main_branch.pg_settings and main_branch.extensions. " + ampBranchFixed)
+		"set its settings with the cluster's main_branch. " + ampBranchFixed)
 	branchName.Validators = append(branchName.Validators, stringvalidator.NoneOf(ampDefaultBranch))
 	attributes["branch_name"] = branchName
 	attributes["parent_branch"] = schema.StringAttribute{
@@ -449,6 +449,7 @@ func (r *resourceAmpBranch) Schema(_ context.Context, _ resource.SchemaRequest, 
 	}
 	attributes["pg_settings"] = ampPgSettingsAttribute("PostgreSQL settings of the branch, such as work_mem. They apply to every endpoint on the branch; " +
 		"an endpoint's own pg_settings override them.")
+	attributes["write_lease"] = ampWriteLeaseAttribute("the branch")
 	attributes["extensions"] = ampExtensionsAttribute("Extensions to install in the branch.")
 	attributes["ttl"] = schema.StringAttribute{
 		Description: "Reserved for deleting the branch automatically after a duration, such as 24h. Not supported yet.",
@@ -603,8 +604,10 @@ func (r resourceAmpBranch) Create(ctx context.Context, req resource.CreateReques
 		if err := waitForAmp(ctx, scope, targets); err != nil {
 			return fmt.Errorf("the branch did not become ready: %v", err)
 		}
-		// AMP refuses extensions on a new branch, so they are added once it exists, with those it
-		// started with from its parent.
+		// AMP refuses a write lease and extensions on a new branch, so they are declared once it
+		// exists, the extensions with those it started with from its parent.
+		after := ampBranchSpec{WriteTokenSettings: managedWriteLease(plan.WriteLease, nil)}
+		what := "the write lease was not applied"
 		if extensions := stringsFromTf(plan.Extensions); len(extensions) > 0 {
 			snap, err := scope.snapshot(ctx)
 			if err != nil {
@@ -613,13 +616,20 @@ func (r resourceAmpBranch) Create(ctx context.Context, req resource.CreateReques
 			if env, ok := ampEnvDeclaring(snap, ampKindBranch, branchPath); ok {
 				extensions = ampWithExtensions(extensions, ampBranchExtensions(env, pool, clusterName, branchName, false))
 			}
-			items := []ampPatchItem{{Kind: ampKindBranch, Name: branchPath, Spec: ampBranchSpec{Extensions: extensions}}}
-			if err := scope.apply(ctx, region, ampIntentUpdate, items); err != nil {
-				return fmt.Errorf("unable to add extensions: %v", err)
+			after.Extensions, what = extensions, "the extensions were not added"
+			if after.WriteTokenSettings != nil {
+				what = "the write lease and extensions were not applied"
 			}
-			if err := waitForAmp(ctx, scope, targets); err != nil {
-				return ampWithdrawRefused(ctx, scope, region, clusterName, branchName, fmt.Errorf("the extensions were not added: %v", err))
-			}
+		}
+		if after.WriteTokenSettings == nil && after.Extensions == nil {
+			return nil
+		}
+		items := []ampPatchItem{{Kind: ampKindBranch, Name: branchPath, Spec: after}}
+		if err := scope.apply(ctx, region, ampIntentUpdate, items); err != nil {
+			return fmt.Errorf("%s: %v", what, err)
+		}
+		if err := waitForAmp(ctx, scope, targets); err != nil {
+			return ampWithdrawRefused(ctx, scope, region, clusterName, branchName, fmt.Errorf("%s: %v", what, err))
 		}
 		return nil
 	}()
@@ -671,6 +681,7 @@ func resourceAmpBranchRead(ctx context.Context, scope ampScope, clusterName, bra
 		ForkPointLsn:     tfString(spec.ForkPointLsn),
 		ParentEndpointID: optionalString(prior.ParentEndpointID),
 		PgSettings:       mapToTf(derefMap(spec.PgSettings), prior.PgSettings),
+		WriteLease:       ampWriteLeaseToTf(spec.WriteTokenSettings, prior.WriteLease),
 		Extensions:       stringsToTf(ampKeptExtensions(extensions, prior.Extensions), prior.Extensions),
 		Ttl:              types.StringNull(),
 		ForceDestroy:     prior.ForceDestroy,
@@ -716,7 +727,7 @@ func (r resourceAmpBranch) Read(ctx context.Context, req resource.ReadRequest, r
 	// from AMP (see ampImportedForkExtensions).
 	imported := ampImported(ctx, req.Private)
 	if imported {
-		state.PgSettings, state.Extensions = ampEmptyMap(), ampAllExtensions
+		state.PgSettings, state.WriteLease, state.Extensions = ampEmptyMap(), ampImportedWriteLease(), ampAllExtensions
 	}
 	branch, found, err := resourceAmpBranchRead(ctx, scope, state.ClusterName.ValueString(), state.BranchName.ValueString(), state)
 	if isYcpNotFound(err) || (err == nil && !found) {
@@ -749,7 +760,11 @@ func (r resourceAmpBranch) Update(ctx context.Context, req resource.UpdateReques
 	}
 	branchPath := ampBranchName(scope.pool(), clusterName, branchName)
 	// Settings Terraform has never managed are left out, so a fork keeps those it inherited.
-	spec := ampBranchSpec{PgSettings: managedMap(plan.PgSettings, state.PgSettings), Extensions: stringsFromTf(plan.Extensions)}
+	spec := ampBranchSpec{
+		PgSettings:         managedMap(plan.PgSettings, state.PgSettings),
+		WriteTokenSettings: managedWriteLease(plan.WriteLease, state.WriteLease),
+		Extensions:         stringsFromTf(plan.Extensions),
+	}
 	if spec.Extensions != nil {
 		snap, err := scope.snapshot(ctx)
 		if err != nil {
@@ -760,7 +775,7 @@ func (r resourceAmpBranch) Update(ctx context.Context, req resource.UpdateReques
 			spec.Extensions = ampWithExtensions(spec.Extensions, ampBranchExtensions(env, scope.pool(), clusterName, branchName, false))
 		}
 	}
-	if spec.PgSettings != nil || spec.Extensions != nil {
+	if spec.PgSettings != nil || spec.WriteTokenSettings != nil || spec.Extensions != nil {
 		items := []ampPatchItem{{Kind: ampKindBranch, Name: branchPath, Spec: spec}}
 		if err := scope.apply(ctx, region, ampIntentUpdate, items); err != nil {
 			resp.Diagnostics.AddError("Unable to update branch "+branchName, err.Error())

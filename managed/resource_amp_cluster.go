@@ -58,12 +58,11 @@ type resourceAmpCluster struct {
 }
 
 func ampClusterConfigFromPlan(plan AmpCluster, prior *AmpCluster) ampClusterConfig {
-	priorPg := types.MapNull(types.StringType)
+	priorMain := types.ObjectNull(ampMainBranchAttrTypes)
 	if prior != nil {
-		priorPg = ampMainBranchOf(prior.MainBranch).PgSettings
+		priorMain = prior.MainBranch
 	}
-	main := ampMainBranchOf(plan.MainBranch)
-	return newAmpClusterConfig(plan.PgVersion, plan.Engine, main.PgSettings, main.Extensions, priorPg)
+	return newAmpClusterConfig(plan.PgVersion, plan.Engine, plan.MainBranch, priorMain)
 }
 
 func (r resourceAmpCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {

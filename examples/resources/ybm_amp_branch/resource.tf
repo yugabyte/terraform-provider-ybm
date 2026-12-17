@@ -16,6 +16,12 @@ resource "ybm_amp_branch" "dev" {
     work_mem = "128MB"
   }
   extensions = ["vector"]
+
+  # Optional; how long the branch holds the right to write, and how often that is renewed
+  write_lease = {
+    ttl_ms        = 15000
+    renew_seconds = 5
+  }
 }
 
 # A branch forked from another branch at a given LSN, which needs no endpoint on that branch

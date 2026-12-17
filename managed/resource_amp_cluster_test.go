@@ -145,14 +145,16 @@ func TestAmpEndpointSpecLeavesUnsetValuesToTheService(t *testing.T) {
 
 func TestAmpClusterConfigLeavesUnsetValuesToTheService(t *testing.T) {
 	nullMap := types.MapNull(types.StringType)
-	c := newAmpClusterConfig(types.Int64Unknown(), types.StringUnknown(), nullMap, nil, nullMap)
+	noMain := types.ObjectNull(ampMainBranchAttrTypes)
+	c := newAmpClusterConfig(types.Int64Unknown(), types.StringUnknown(), noMain, noMain)
 	if b, _ := json.Marshal(c.clusterSpec()); string(b) != `{}` {
 		t.Errorf("cluster spec = %s", b)
 	}
 	if b, _ := json.Marshal(c.mainBranchSpec(true)); string(b) != `{}` {
 		t.Errorf("main branch spec = %s", b)
 	}
-	c = newAmpClusterConfig(types.Int64Value(17), types.StringValue("postgres"), nullMap, []types.String{types.StringValue("vector")}, nullMap)
+	main := AmpMainBranch{PgSettings: nullMap, Extensions: []types.String{types.StringValue("vector")}, ID: types.StringNull(), State: types.StringNull()}.object()
+	c = newAmpClusterConfig(types.Int64Value(17), types.StringValue("postgres"), main, noMain)
 	// The main branch gets its extensions from the spec its cluster is created with. More are
 	// declared on the branch itself, once it exists.
 	if b, _ := json.Marshal(c.clusterSpec()); string(b) != `{"pg_version":17,"engine":"postgres","extensions":["vector"]}` {
