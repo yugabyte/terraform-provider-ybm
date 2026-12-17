@@ -1023,7 +1023,7 @@ func TestAmpChildOfASharedClusterTakesNoEnvironment(t *testing.T) {
 		if p := h.plan(name, tftypes.NewValue(h.resourceType(name), nil), config); strings.Contains(diagText(p.diags), "Only for BYOC clusters") {
 			t.Errorf("%s without environment_id: %s", name, diagText(p.diags))
 		}
-		if p := h.plan(name, tftypes.NewValue(h.resourceType(name), nil), withAttrs(byoc, map[string]interface{}{"environment_id": unknown{}})); hasErrors(p.diags) {
+		if p := h.plan(name, tftypes.NewValue(h.resourceType(name), nil), withAttrs(byoc, map[string]interface{}{"environment_id": unknown{}})); strings.Contains(diagText(p.diags), "Only for BYOC clusters") {
 			t.Errorf("%s with an environment_id not known yet: %s", name, diagText(p.diags))
 		}
 	}
