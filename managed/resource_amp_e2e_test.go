@@ -342,7 +342,7 @@ func TestAeonPgBranchesAndEndpoints(t *testing.T) {
 	// A branch is forked from its parent's read_write endpoint, which on main also sets the
 	// cluster's password.
 	mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
-		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+		"cluster_name": "orders", "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("Password123#"),
 	})
 	// A cluster_id that is not the cluster's fails.
 	if _, diags := h.apply("ybm_amp_branch", tftypes.Value{}, map[string]interface{}{
@@ -1074,7 +1074,7 @@ func TestAmpBranchWaitsForItsParentsWriter(t *testing.T) {
 	primaryUp := make(chan tftypes.Value, 1)
 	go func() {
 		state, diags := h.with(t).apply("ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
-			"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"),
+			"cluster_name": "orders", "endpoint_name": "primary", "connectivity_mode": "nlb_external", "role": "read_write", "credentials": creds("Password123#"),
 		})
 		if hasErrors(diags) {
 			t.Errorf("main's read_write endpoint: %s", diagText(diags))
@@ -1118,9 +1118,9 @@ func TestAmpBranchWaitsForItsParentsWriter(t *testing.T) {
 
 	// A parent_endpoint_id that is known is checked, when the branch is planned and again when it
 	// is created: it has to be the parent's read_write endpoint.
-	replica := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "endpoint_name": "replica"})
+	replica := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "endpoint_name": "replica", "connectivity_mode": "nlb_external"})
 	devWriter := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, map[string]interface{}{
-		"cluster_name": "orders", "branch_name": "dev", "endpoint_name": "rw", "role": "read_write",
+		"cluster_name": "orders", "branch_name": "dev", "endpoint_name": "rw", "connectivity_mode": "nlb_external", "role": "read_write",
 	})
 	qa := map[string]interface{}{"cluster_name": "orders", "branch_name": "qa"}
 	for id, want := range map[string]string{
