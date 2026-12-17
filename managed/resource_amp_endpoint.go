@@ -428,12 +428,20 @@ func (r resourceAmpEndpoint) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 	endpointPath := ampEndpointPath(scope.pool(), state.ClusterName.ValueString(), state.BranchName.ValueString(), endpointName)
-	items := []ampPatchItem{{Kind: ampKindEndpoint, Name: endpointPath, Spec: config.spec(false)}}
+	spec := config.spec(false)
+	// What the endpoint declares now, to put back should AMP refuse what this update declares.
+	before, err := ampDeclaredSpec(ctx, scope, ampKindEndpoint, endpointPath)
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to update endpoint "+endpointName, err.Error())
+		return
+	}
+	items := []ampPatchItem{{Kind: ampKindEndpoint, Name: endpointPath, Spec: spec}}
 	if err := scope.apply(ctx, region, ampIntentUpdate, items); err != nil {
 		resp.Diagnostics.AddError("Unable to update endpoint "+endpointName, err.Error())
 		return
 	}
 	if err := waitForAmp(ctx, scope, []ampTarget{{Kind: ampKindEndpoint, Name: endpointPath}}); err != nil {
+		err = ampWithdrawRefusedSettings(ctx, scope, region, endpointPath, spec, before, err)
 		resp.Diagnostics.AddError("Endpoint "+endpointName+" did not converge", err.Error())
 		return
 	}

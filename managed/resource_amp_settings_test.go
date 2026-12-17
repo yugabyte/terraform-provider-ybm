@@ -199,6 +199,64 @@ func TestAmpEndpointDaemonSettings(t *testing.T) {
 		withAttrs(bare, map[string]interface{}{"endpoint_name": "x", "pageserver_settings": map[string]string{"eager": " "}}), "must not be empty")
 }
 
+// A setting AMP refuses, such as a name it does not know, does not stay declared: the endpoint
+// goes back to what it declared before, so it is not left refused with nothing in the plan to fix it.
+func TestAmpEndpointRefusedSettingsArePutBack(t *testing.T) {
+	h := newTfHarness(t)
+	path := testAccountID + "/orders/main/primary"
+	mustApply(t, h, "ybm_amp_cluster", tftypes.Value{}, map[string]interface{}{"cluster_name": "orders", "region": "us-east-1"})
+	config := map[string]interface{}{
+		"cluster_name": "orders", "endpoint_name": "primary", "role": "read_write", "credentials": creds("Password123#"), "cpu": "2",
+	}
+	endpoint := mustApply(t, h, "ybm_amp_endpoint", tftypes.Value{}, config)
+
+	// An endpoint that had no settings: the refused ones are cleared.
+	bad := withAttrs(config, map[string]interface{}{"pageserver_settings": map[string]string{"unknown_setting": "1"}})
+	_, diags := h.apply("ybm_amp_endpoint", endpoint, bad)
+	for _, want := range []string{`unknown key "unknown_setting"`, "pageserver_settings is declared as it was before this apply", "Correct the configuration and apply again"} {
+		if !strings.Contains(diagText(diags), want) {
+			t.Errorf("a refused setting: want %q in: %s", want, diagText(diags))
+		}
+	}
+	if got := specJSON(managedSpec(t, h, "us-east-1", ampKindEndpoint, path), "pageserver_settings"); got != `{}` {
+		t.Errorf("pageserver_settings after a refused update = %s", got)
+	}
+	// The state is still the one before the update, so dropping the setting plans nothing, and
+	// the endpoint is ready: a later change goes through.
+	endpoint = h.read("ybm_amp_endpoint", endpoint)
+	if attrString(t, endpoint, "state") != "ready" {
+		t.Errorf("state after a refused update = %s", attrString(t, endpoint, "state"))
+	}
+	requirePlanNoop(t, h, "ybm_amp_endpoint", endpoint, config)
+	config["cpu"] = "4"
+	endpoint = mustApply(t, h, "ybm_amp_endpoint", endpoint, config)
+
+	// An endpoint that had settings gets them back, and only the map that was sent.
+	config["pageserver_settings"] = map[string]string{"tenant_config.pitr_interval": "1h"}
+	config["safekeeper_settings"] = map[string]string{"heartbeat_timeout": "10s"}
+	endpoint = mustApply(t, h, "ybm_amp_endpoint", endpoint, config)
+	bad = withAttrs(config, map[string]interface{}{"pageserver_settings": map[string]string{"tenant_config.pitr_interval": "2h", "unknown_setting": "1"}})
+	if _, diags := h.apply("ybm_amp_endpoint", endpoint, bad); !strings.Contains(diagText(diags), "pageserver_settings is declared as it was before this apply") ||
+		strings.Contains(diagText(diags), "safekeeper_settings is declared") {
+		t.Errorf("a refused change of settings: %s", diagText(diags))
+	}
+	spec := managedSpec(t, h, "us-east-1", ampKindEndpoint, path)
+	if specJSON(spec, "pageserver_settings") != `{"tenant_config.pitr_interval":"1h"}` || specJSON(spec, "safekeeper_settings") != `{"heartbeat_timeout":"10s"}` {
+		t.Errorf("settings after a refused change = %v", spec)
+	}
+	requirePlanNoop(t, h, "ybm_amp_endpoint", h.read("ybm_amp_endpoint", endpoint), config)
+
+	// An endpoint that AMP refused before the update is left as the update declares it: what it
+	// declared before is what was refused.
+	spec["safekeeper_settings"] = map[string]interface{}{"unknown_other": true}
+	setManagedSpec(h, "us-east-1", ampKindEndpoint, path, spec)
+	fixed := withAttrs(config, map[string]interface{}{"safekeeper_settings": map[string]string{"heartbeat_timeout": "20s"}})
+	mustApply(t, h, "ybm_amp_endpoint", h.read("ybm_amp_endpoint", endpoint), fixed)
+	if got := specJSON(managedSpec(t, h, "us-east-1", ampKindEndpoint, path), "safekeeper_settings"); got != `{"heartbeat_timeout":"20s"}` {
+		t.Errorf("safekeeper_settings after correcting a refused endpoint = %s", got)
+	}
+}
+
 func tolerations(items ...map[string]interface{}) []map[string]interface{} { return items }
 
 func zoneSpread(changes map[string]interface{}) map[string]interface{} {
@@ -321,17 +379,22 @@ func TestAmpEndpointScheduling(t *testing.T) {
 		many[i] = map[string]interface{}{"key": fmt.Sprintf("k%d", i), "operator": "Exists"}
 	}
 	for want, attrs := range map[string]map[string]interface{}{
-		"takes no value":            {"tolerations": tolerations(map[string]interface{}{"key": "a", "operator": "Exists", "value": "b"})},
-		"must have operator Exists": {"tolerations": tolerations(map[string]interface{}{"value": "b"})},
-		"only to a toleration with": {"tolerations": tolerations(map[string]interface{}{"key": "a", "effect": "NoSchedule", "toleration_seconds": 5})},
-		"value must be one of":      {"tolerations": tolerations(map[string]interface{}{"key": "a", "effect": "Never"})},
-		"at most 32":                {"tolerations": many},
-		"must select something":     {"topology_spread_constraints": []map[string]interface{}{zoneSpread(map[string]interface{}{"label_selector": map[string]interface{}{}})}},
-		"at least 1":                {"topology_spread_constraints": []map[string]interface{}{zoneSpread(map[string]interface{}{"max_skew": 0})}},
-		"only to a constraint with": {"topology_spread_constraints": []map[string]interface{}{zoneSpread(map[string]interface{}{"min_domains": 2})}},
-		"values is required":        {"topology_spread_constraints": []map[string]interface{}{zoneSpread(map[string]interface{}{"label_selector": map[string]interface{}{"match_expressions": []map[string]interface{}{{"key": "a", "operator": "In"}}}})}},
-		"values is not allowed":     {"topology_spread_constraints": []map[string]interface{}{zoneSpread(map[string]interface{}{"label_selector": map[string]interface{}{"match_expressions": []map[string]interface{}{{"key": "a", "operator": "Exists", "values": []string{"b"}}}}})}},
-		"topology_key attribute":    {"topology_spread_constraints": []map[string]interface{}{{"max_skew": 1, "when_unsatisfiable": "DoNotSchedule", "label_selector": map[string]interface{}{"match_labels": map[string]string{"a": "b"}}}}},
+		"takes no value":                                   {"tolerations": tolerations(map[string]interface{}{"key": "a", "operator": "Exists", "value": "b"})},
+		"must have operator Exists":                        {"tolerations": tolerations(map[string]interface{}{"value": "b"})},
+		"only to a toleration with":                        {"tolerations": tolerations(map[string]interface{}{"key": "a", "effect": "NoSchedule", "toleration_seconds": 5})},
+		"value must be one of":                             {"tolerations": tolerations(map[string]interface{}{"key": "a", "effect": "Never"})},
+		"at most 32":                                       {"tolerations": many},
+		"must select something":                            {"topology_spread_constraints": []map[string]interface{}{zoneSpread(map[string]interface{}{"label_selector": map[string]interface{}{}})}},
+		"at least 1":                                       {"topology_spread_constraints": []map[string]interface{}{zoneSpread(map[string]interface{}{"max_skew": 0})}},
+		"only to a constraint with":                        {"topology_spread_constraints": []map[string]interface{}{zoneSpread(map[string]interface{}{"min_domains": 2})}},
+		"values is required":                               {"topology_spread_constraints": []map[string]interface{}{zoneSpread(map[string]interface{}{"label_selector": map[string]interface{}{"match_expressions": []map[string]interface{}{{"key": "a", "operator": "In"}}}})}},
+		"values is not allowed":                            {"topology_spread_constraints": []map[string]interface{}{zoneSpread(map[string]interface{}{"label_selector": map[string]interface{}{"match_expressions": []map[string]interface{}{{"key": "a", "operator": "Exists", "values": []string{"b"}}}}})}},
+		"Duplicate constraint":                             {"topology_spread_constraints": []map[string]interface{}{zoneSpread(nil), zoneSpread(map[string]interface{}{"max_skew": 2})}},
+		"is already a key of label_selector":               {"topology_spread_constraints": []map[string]interface{}{zoneSpread(map[string]interface{}{"match_label_keys": []string{"amp.yugabyte.com/cluster-id"}})}},
+		`"not a key!" is not a valid Kubernetes label key`: {"topology_spread_constraints": []map[string]interface{}{zoneSpread(map[string]interface{}{"topology_key": "not a key!"})}},
+		`"Bad/Prefix/x" is not a valid`:                    {"tolerations": tolerations(map[string]interface{}{"key": "Bad/Prefix/x", "operator": "Exists"})},
+		"Invalid label value":                              {"tolerations": tolerations(map[string]interface{}{"key": "a", "value": "not a value"})},
+		"topology_key attribute":                           {"topology_spread_constraints": []map[string]interface{}{{"max_skew": 1, "when_unsatisfiable": "DoNotSchedule", "label_selector": map[string]interface{}{"match_labels": map[string]string{"a": "b"}}}}},
 	} {
 		requirePlanError(t, h, "ybm_amp_endpoint", tftypes.Value{}, withAttrs(other, attrs), want)
 	}

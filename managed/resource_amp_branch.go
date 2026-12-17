@@ -444,6 +444,9 @@ func (r resourceAmpBranch) Create(ctx context.Context, req resource.CreateReques
 				extensions = ampWithExtensions(extensions, ampBranchExtensions(env, pool, clusterName, branchName, false))
 			}
 			after.Extensions, what = extensions, "the extensions were not added"
+			if after.WriteTokenSettings != nil {
+				what = "the write lease and extensions were not applied"
+			}
 		}
 		if after.WriteTokenSettings == nil && after.Extensions == nil {
 			return nil

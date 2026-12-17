@@ -41,6 +41,9 @@ const (
 	ampStateError = "error"
 )
 
+// ampStateRejected is the state of a resource whose declaration AMP refused.
+const ampStateRejected = "rejected"
+
 // Observed states the reconcile agent reports for a resource it cannot or will not converge.
 var ampTerminalStates = map[string]bool{
 	"rejected":   true,

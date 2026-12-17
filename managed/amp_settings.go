@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -46,6 +47,8 @@ var (
 	ampSelectorOperators    = []string{"In", "NotIn", "Exists", "DoesNotExist"}
 	ampSchedulingPolicies   = []string{"Honor", "Ignore"}
 	ampNotBlank             = regexp.MustCompile(`\S`)
+	ampDNSSubdomain         = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+	ampLabelName            = regexp.MustCompile(`^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`)
 	ampPlainNumber          = regexp.MustCompile(`^-?\d+(\.\d+)?$`)
 	ampWriteLeaseAttrTypes  = map[string]attr.Type{"ttl_ms": types.Int64Type, "renew_seconds": types.Int64Type}
 	ampSchedulingAttributes = []string{"tolerations", "topology_spread_constraints"}
@@ -95,6 +98,101 @@ func sameJSON(a, b interface{}) bool {
 		return false
 	}
 	return reflect.DeepEqual(x, y)
+}
+
+// ampQualifiedName checks a Kubernetes qualified name, as a label, taint or topology key is: an
+// optional DNS subdomain prefix and a name of at most 63 characters. The controller refuses others.
+func ampQualifiedName(key string) error {
+	name := key
+	if prefix, rest, ok := strings.Cut(key, "/"); ok {
+		if len(prefix) > 253 || !ampDNSSubdomain.MatchString(prefix) {
+			return fmt.Errorf("the prefix before the slash must be a lowercase DNS subdomain of at most 253 characters")
+		}
+		name = rest
+	}
+	if len(name) > 63 || !ampLabelName.MatchString(name) {
+		return fmt.Errorf("the name must be 1 to 63 letters, digits, '-', '_' or '.', starting and ending with a letter or digit")
+	}
+	return nil
+}
+
+// ampLabelValue checks a Kubernetes label value, which may be empty.
+func ampLabelValue(value string) error {
+	if len(value) > 63 || (value != "" && !ampLabelName.MatchString(value)) {
+		return fmt.Errorf("must be at most 63 letters, digits, '-', '_' or '.', starting and ending with a letter or digit")
+	}
+	return nil
+}
+
+// ampLabelValidator checks a string as a Kubernetes label key or value. An empty key is left to
+// the checks that know whether one is needed.
+type ampLabelValidator struct{ value bool }
+
+func (v ampLabelValidator) Description(context.Context) string {
+	if v.value {
+		return "must be a valid Kubernetes label value"
+	}
+	return "must be a valid Kubernetes label key"
+}
+
+func (v ampLabelValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v ampLabelValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	text := req.ConfigValue.ValueString()
+	if v.value {
+		if err := ampLabelValue(text); err != nil {
+			resp.Diagnostics.AddAttributeError(req.Path, "Invalid label value", fmt.Sprintf("%q %v.", text, err))
+		}
+		return
+	}
+	if text == "" {
+		return
+	}
+	if err := ampQualifiedName(text); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid label key", fmt.Sprintf("%q is not a valid Kubernetes label key: %v.", text, err))
+	}
+}
+
+// ampDistinctSpreadValidator refuses two constraints with the same topology_key and
+// when_unsatisfiable, as Kubernetes does.
+type ampDistinctSpreadValidator struct{}
+
+func (ampDistinctSpreadValidator) Description(context.Context) string {
+	return "must not have two constraints with the same topology_key and when_unsatisfiable"
+}
+
+func (v ampDistinctSpreadValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (ampDistinctSpreadValidator) ValidateList(_ context.Context, req validator.ListRequest, resp *validator.ListResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	seen := map[[2]string]bool{}
+	for i, elem := range req.ConfigValue.Elements() {
+		o, ok := elem.(types.Object)
+		if !ok || !known(o.IsNull(), o.IsUnknown()) {
+			continue
+		}
+		key, _ := o.Attributes()["topology_key"].(types.String)
+		when, _ := o.Attributes()["when_unsatisfiable"].(types.String)
+		if !known(key.IsNull(), key.IsUnknown()) || !known(when.IsNull(), when.IsUnknown()) {
+			continue
+		}
+		pair := [2]string{key.ValueString(), when.ValueString()}
+		if seen[pair] {
+			resp.Diagnostics.AddAttributeError(req.Path.AtListIndex(i), "Duplicate constraint",
+				fmt.Sprintf("Another constraint already has topology_key %s with when_unsatisfiable %s. Kubernetes takes one constraint for each such pair.",
+					pair[0], pair[1]))
+		}
+		seen[pair] = true
+	}
 }
 
 // Write lease.
@@ -287,6 +385,7 @@ func ampTolerationsAttribute() schema.Attribute {
 				"key": schema.StringAttribute{
 					Description: "The taint key to tolerate. Leave it unset, with operator Exists, to tolerate every taint.",
 					Optional:    true,
+					Validators:  []validator.String{ampLabelValidator{}},
 				},
 				"operator": schema.StringAttribute{
 					Description: "Equal or Exists. Defaults to Equal.",
@@ -296,6 +395,7 @@ func ampTolerationsAttribute() schema.Attribute {
 				"value": schema.StringAttribute{
 					Description: "The taint value to match. Not allowed with operator Exists.",
 					Optional:    true,
+					Validators:  []validator.String{ampLabelValidator{value: true}},
 				},
 				"effect": schema.StringAttribute{
 					Description: "The taint effect to match: " + strings.Join(ampTaintEffects, ", ") + ". Leave it unset to match every effect.",
@@ -350,7 +450,7 @@ func ampTopologySpreadAttribute() schema.Attribute {
 			fmt.Sprintf("which selects the cluster's other endpoints. At most %d. Can be changed in place. ", ampMaxSpreadConstraints) +
 			"Leave it unset to leave them as they are; set it to [] to clear them.",
 		Optional:   true,
-		Validators: []validator.List{listvalidator.SizeAtMost(ampMaxSpreadConstraints)},
+		Validators: []validator.List{listvalidator.SizeAtMost(ampMaxSpreadConstraints), ampDistinctSpreadValidator{}},
 		NestedObject: schema.NestedAttributeObject{
 			Validators: []validator.Object{ampTopologySpreadValidator{}},
 			Attributes: map[string]schema.Attribute{
@@ -362,7 +462,7 @@ func ampTopologySpreadAttribute() schema.Attribute {
 				"topology_key": schema.StringAttribute{
 					Description: "The node label that defines a domain, such as topology.kubernetes.io/zone.",
 					Required:    true,
-					Validators:  []validator.String{notBlank},
+					Validators:  []validator.String{notBlank, ampLabelValidator{}},
 				},
 				"when_unsatisfiable": schema.StringAttribute{
 					Description: "What to do with a pod that does not satisfy the constraint: " + strings.Join(ampWhenUnsatisfiable, " or ") + ".",
@@ -378,7 +478,10 @@ func ampTopologySpreadAttribute() schema.Attribute {
 							Description: "Labels a pod must have.",
 							ElementType: types.StringType,
 							Optional:    true,
-							Validators:  []validator.Map{mapvalidator.KeysAre(notBlank)},
+							Validators: []validator.Map{
+								mapvalidator.KeysAre(notBlank, ampLabelValidator{}),
+								mapvalidator.ValueStringsAre(ampLabelValidator{value: true}),
+							},
 						},
 						"match_expressions": schema.ListNestedAttribute{
 							Description: "Label requirements a pod must meet.",
@@ -389,7 +492,7 @@ func ampTopologySpreadAttribute() schema.Attribute {
 									"key": schema.StringAttribute{
 										Description: "The label key.",
 										Required:    true,
-										Validators:  []validator.String{notBlank},
+										Validators:  []validator.String{notBlank, ampLabelValidator{}},
 									},
 									"operator": schema.StringAttribute{
 										Description: strings.Join(ampSelectorOperators, ", ") + ".",
@@ -400,6 +503,7 @@ func ampTopologySpreadAttribute() schema.Attribute {
 										Description: "The values. Required with In and NotIn, and not allowed with Exists and DoesNotExist.",
 										ElementType: types.StringType,
 										Optional:    true,
+										Validators:  []validator.List{listvalidator.ValueStringsAre(ampLabelValidator{value: true})},
 									},
 								},
 							},
@@ -422,9 +526,10 @@ func ampTopologySpreadAttribute() schema.Attribute {
 					Validators:  []validator.String{stringvalidator.OneOf(ampSchedulingPolicies...)},
 				},
 				"match_label_keys": schema.ListAttribute{
-					Description: "Pod label keys whose values, taken from the pod, are added to the selector.",
+					Description: "Pod label keys whose values, taken from the pod, are added to the selector. Not a key that label_selector already names.",
 					ElementType: types.StringType,
 					Optional:    true,
+					Validators:  []validator.List{listvalidator.ValueStringsAre(notBlank, ampLabelValidator{})},
 				},
 			},
 		},
@@ -453,6 +558,25 @@ func (ampTopologySpreadValidator) ValidateObject(ctx context.Context, req valida
 		selector := labelSelector.Attributes()
 		labels, _ := selector["match_labels"].(types.Map)
 		expressions, _ := selector["match_expressions"].(types.List)
+		// Kubernetes refuses a match_label_keys entry that the selector already names.
+		named := map[string]bool{}
+		for key := range labels.Elements() {
+			named[key] = true
+		}
+		for _, e := range expressions.Elements() {
+			if o, ok := e.(types.Object); ok {
+				if key, ok := o.Attributes()["key"].(types.String); ok {
+					named[key.ValueString()] = true
+				}
+			}
+		}
+		matchLabelKeys, _ := attrs["match_label_keys"].(types.List)
+		for i, e := range matchLabelKeys.Elements() {
+			if key, ok := e.(types.String); ok && known(key.IsNull(), key.IsUnknown()) && named[key.ValueString()] {
+				resp.Diagnostics.AddAttributeError(req.Path.AtName("match_label_keys").AtListIndex(i), "Key already in label_selector",
+					fmt.Sprintf("match_label_keys entry %s is already a key of label_selector. Remove it from one of the two.", key.ValueString()))
+			}
+		}
 		if !labels.IsUnknown() && !expressions.IsUnknown() && len(labels.Elements()) == 0 && len(expressions.Elements()) == 0 {
 			resp.Diagnostics.AddAttributeError(req.Path.AtName("label_selector"), "Empty selector",
 				"label_selector must select something: set match_labels or match_expressions. "+
@@ -649,4 +773,77 @@ func managedScheduling[T any](configured bool, next []T, update, managed bool, c
 		return nil
 	}
 	return &next
+}
+
+// ampSettingsKeys are the spec keys of an endpoint's settings and scheduling, with what clears each.
+var ampSettingsKeys = map[string]string{
+	"pageserver_settings": "{}", "safekeeper_settings": "{}", "tolerations": "[]", "topology_spread_constraints": "[]",
+}
+
+// ampDeclaredSpec returns the top-level keys of the spec a resource declares now, or nil when AMP
+// already refuses the resource: what it declares is then not something to go back to.
+func ampDeclaredSpec(ctx context.Context, scope ampScope, kind, name string) (map[string]json.RawMessage, error) {
+	snap, err := scope.snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	declared := map[string]json.RawMessage{}
+	if env, ok := ampEnvDeclaring(snap, kind, name); ok {
+		if o, reported := findAmpObserved(env.Observed, kind, name); reported && o.State == ampStateRejected {
+			return nil, nil
+		}
+		if r, _ := findAmpDesired(env.Desired, kind, name); len(r.Spec) > 0 {
+			if err := json.Unmarshal(r.Spec, &declared); err != nil {
+				return nil, fmt.Errorf("unable to parse the spec of %s %s: %v", kind, name, err)
+			}
+		}
+	}
+	return declared, nil
+}
+
+// ampWithdrawRefusedSettings declares an endpoint's settings and scheduling back to what they
+// were before an update that AMP refused, such as one with a setting name it does not know. The
+// refused ones would otherwise stay declared and keep the endpoint refused: the update failed, so
+// the state still has the earlier values, and a configuration that goes back to them plans
+// nothing that would declare the endpoint again. Only what the update sent is put back, and a
+// key the endpoint did not declare before is cleared, which is the same. An endpoint that AMP
+// already refused before the update (before is nil) is left as the update declared it. It is best
+// effort: its own failure is added to the error already reported.
+func ampWithdrawRefusedSettings(ctx context.Context, scope ampScope, region, endpointPath string, sent ampEndpointSpec, before map[string]json.RawMessage, cause error) error {
+	var sentKeys map[string]json.RawMessage
+	if before == nil || json.Unmarshal(mustMarshal(sent), &sentKeys) != nil {
+		return cause
+	}
+	back := map[string]json.RawMessage{}
+	var names []string
+	for key, empty := range ampSettingsKeys {
+		if _, ok := sentKeys[key]; !ok {
+			continue
+		}
+		back[key] = json.RawMessage(empty)
+		if prior, ok := before[key]; ok {
+			back[key] = prior
+		}
+		names = append(names, key)
+	}
+	if len(back) == 0 {
+		return cause
+	}
+	sort.Strings(names)
+	what := strings.Join(names, ", ")
+	snap, err := scope.snapshot(ctx)
+	if err != nil {
+		return fmt.Errorf("%v; %s could not be put back to what it was: %v", cause, what, err)
+	}
+	env, ok := ampEnvDeclaring(snap, ampKindEndpoint, endpointPath)
+	if !ok {
+		return cause
+	}
+	if o, reported := findAmpObserved(env.Observed, ampKindEndpoint, endpointPath); !reported || o.State != ampStateRejected {
+		return cause
+	}
+	if err := scope.apply(ctx, region, ampIntentUpdate, []ampPatchItem{{Kind: ampKindEndpoint, Name: endpointPath, Spec: back}}); err != nil {
+		return fmt.Errorf("%v; %s could not be put back to what it was: %v", cause, what, err)
+	}
+	return fmt.Errorf("%v; %s is declared as it was before this apply, so the endpoint is no longer refused. Correct the configuration and apply again", cause, what)
 }

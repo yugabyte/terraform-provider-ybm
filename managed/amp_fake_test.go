@@ -175,6 +175,19 @@ func fakeObserved(desired []ampResource) []ampObserved {
 			if spec.Connectivity != nil && spec.Connectivity.Mode != "" {
 				attrs["connectivity_mode"] = spec.Connectivity.Mode
 			}
+			// As AMP, refuse a setting name it does not know. Tests name such a setting with this prefix.
+			refused := ""
+			for daemon, settings := range map[string]*map[string]interface{}{"pageserver_settings": spec.PageserverSettings, "safekeeper_settings": spec.SafekeeperSettings} {
+				for key := range derefSettings(settings) {
+					if strings.HasPrefix(key, "unknown") {
+						refused = fmt.Sprintf("HTTP 400: %s: unknown key %q (invalid_argument)", daemon, key)
+					}
+				}
+			}
+			if refused != "" {
+				observed = append(observed, ampObserved{Kind: r.Kind, ID: r.Kind + "/" + r.Name, State: ampStateRejected, Attrs: attrs, Error: refused})
+				continue
+			}
 			// As AMP, refuse allowed CIDRs on an endpoint reachable only inside its cluster.
 			if spec.Connectivity != nil && attrs["connectivity_mode"] == ampConnectivityClusterIP &&
 				spec.Connectivity.AllowedCidrs != nil && len(*spec.Connectivity.AllowedCidrs) > 0 {
@@ -190,6 +203,13 @@ func fakeObserved(desired []ampResource) []ampObserved {
 		}
 	}
 	return observed
+}
+
+func derefSettings(m *map[string]interface{}) map[string]interface{} {
+	if m == nil {
+		return nil
+	}
+	return *m
 }
 
 // fakeEngineExtensions are the extensions an engine brings, as AMP's catalog resolves it.
