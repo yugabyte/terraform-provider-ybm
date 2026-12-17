@@ -1019,12 +1019,12 @@ func TestAmpBranchWaitsForItsParentsWriter(t *testing.T) {
 	if p := h.plan("ybm_amp_branch", newBranch, dve); !strings.Contains(diagText(p.diags), "branch dve of cluster orders does not exist yet") {
 		t.Errorf("the plan of a fork of a branch that does not exist: %s", diagText(p.diags))
 	}
-	started := time.Now()
-	if _, diags := h.apply("ybm_amp_branch", tftypes.Value{}, withAttrs(dve, map[string]interface{}{"parent_endpoint_id": "ep-1"})); !strings.Contains(diagText(diags), "parent branch dve does not exist yet") {
-		t.Errorf("a fork of a branch that does not exist: %s", diagText(diags))
+	// An endpoint ID that is known cannot be that of a branch that is not there, so it is refused.
+	if p := h.plan("ybm_amp_branch", newBranch, withAttrs(dve, map[string]interface{}{"parent_endpoint_id": "ep-1"})); !strings.Contains(diagText(p.diags), "parent_endpoint_id ep-1 is not the ID of an endpoint of cluster orders") {
+		t.Errorf("the plan of a fork of a branch that does not exist, with an endpoint ID: %s", diagText(p.diags))
 	}
-	if time.Since(started) > 10*time.Second {
-		t.Errorf("a fork of a branch that does not exist waited %v", time.Since(started))
+	if p := h.plan("ybm_amp_branch", newBranch, withAttrs(dve, map[string]interface{}{"parent_endpoint_id": unknown{}})); hasErrors(p.diags) {
+		t.Errorf("the plan of a fork of a branch this apply creates with its endpoint: %s", diagText(p.diags))
 	}
 
 	// A configuration that creates the endpoint with the branch refers to it. Its ID is not known
@@ -1041,6 +1041,19 @@ func TestAmpBranchWaitsForItsParentsWriter(t *testing.T) {
 	}
 	if p := h.plan("ybm_amp_branch", newBranch, withAttrs(inNewCluster, map[string]interface{}{"parent_endpoint_id": unknown{}})); hasErrors(p.diags) {
 		t.Errorf("the plan of a branch of a new cluster that gives its parent's endpoint: %s", diagText(p.diags))
+	}
+	// A new cluster has no password, so a fork point does not make up for main's endpoint there.
+	withLsn := withAttrs(inNewCluster, map[string]interface{}{"fork_point_lsn": "0/16B3748"})
+	if p := h.plan("ybm_amp_branch", newBranch, withLsn); !strings.Contains(diagText(p.diags), "Missing parent_endpoint_id") ||
+		!strings.Contains(diagText(p.diags), "so the cluster has no password yet") {
+		t.Errorf("the plan of a branch of a new cluster with a fork point: %s", diagText(p.diags))
+	}
+	if p := h.plan("ybm_amp_branch", newBranch, withAttrs(withLsn, map[string]interface{}{"parent_endpoint_id": unknown{}})); hasErrors(p.diags) {
+		t.Errorf("the plan of a branch of a new cluster with a fork point and its parent's endpoint: %s", diagText(p.diags))
+	}
+	// A fork of another branch of a new cluster needs only the fork point.
+	if p := h.plan("ybm_amp_branch", newBranch, withAttrs(withLsn, map[string]interface{}{"parent_branch": "dev"})); hasErrors(p.diags) {
+		t.Errorf("the plan of a fork of another branch of a new cluster with a fork point: %s", diagText(p.diags))
 	}
 
 	// The endpoint is created first, since the branch refers to it. It is declared and still
@@ -1124,6 +1137,19 @@ func TestAmpBranchWaitsForItsParentsWriter(t *testing.T) {
 		if !strings.Contains(diagText(p.diags), want) {
 			t.Errorf("the plan of a branch with a fork point and a wrong parent_endpoint_id: want %q in: %s", want, diagText(p.diags))
 		}
+	}
+	// The ID of main's endpoint on a fork of a branch that does not exist, as with a mistyped
+	// parent_branch, is refused too.
+	if p := h.plan("ybm_amp_branch", newBranch, withAttrs(qa, map[string]interface{}{"parent_branch": "dve", "parent_endpoint_id": primaryID})); !strings.Contains(diagText(p.diags), "is endpoint primary of branch main, not of dve") {
+		t.Errorf("the plan of a fork of a missing branch with main's endpoint: %s", diagText(p.diags))
+	}
+	// A read_write endpoint that is being deleted is still reported but no longer declared.
+	h.fake.mu.Lock()
+	all := copyResources(h.fake.managed["us-east-1"])
+	h.fake.mu.Unlock()
+	deleting := ampForkParentOf([]ampEnvironmentResources{{Desired: withoutAmpSubtree(copyResources(all), pool+"/orders/dev/rw"), Observed: fakeObserved(all)}}, pool, "orders", "dev")
+	if err := checkAmpParentEndpointID(deleting, pool, "orders", "dev", attrString(t, devWriter, "endpoint_id")); err == nil || !strings.Contains(err.Error(), "which is being deleted") {
+		t.Errorf("a parent_endpoint_id of an endpoint that is being deleted: %v", err)
 	}
 	if err := waitForAmpParentWriter(context.Background(), newAmpScope(h.client(), testAccountID, "", ""), "orders", "main", false, attrString(t, replica, "endpoint_id")); err == nil ||
 		!strings.Contains(err.Error(), "which is not read_write") {

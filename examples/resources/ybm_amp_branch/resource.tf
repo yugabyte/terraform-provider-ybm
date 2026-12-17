@@ -7,6 +7,8 @@ resource "ybm_amp_branch" "dev" {
   # AMP forks a branch from its parent's read_write endpoint. When that endpoint is created in the
   # same apply, refer to it here, so that the branch is created after it. Not needed when the
   # parent already has one.
+  # The branch then depends on the endpoint: a targeted destroy of the endpoint destroys the branch
+  # too. Remove this line once the branch exists to avoid that; removing it changes nothing in AMP.
   parent_endpoint_id = ybm_amp_endpoint.primary.endpoint_id
 
   # Optional; both can be changed in place, and extensions can only be added

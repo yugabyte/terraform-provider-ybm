@@ -141,7 +141,8 @@ type ampForkParent struct {
 	needsPassword bool
 	// writer is the path of the read_write endpoint declared on the parent, or "".
 	writer string
-	env    ampEnvironmentResources
+	// env is the environment that declares the cluster, also when the parent does not exist.
+	env ampEnvironmentResources
 }
 
 func ampForkParentOf(snap []ampEnvironmentResources, pool, clusterName, parent string) ampForkParent {
@@ -152,7 +153,7 @@ func ampForkParentOf(snap []ampEnvironmentResources, pool, clusterName, parent s
 	parentPath := ampBranchName(pool, clusterName, parent)
 	if _, declared := findAmpDesired(env.Desired, ampKindBranch, parentPath); !declared {
 		if _, reported := findAmpObserved(env.Observed, ampKindBranch, parentPath); !reported {
-			return ampForkParent{}
+			return ampForkParent{env: env}
 		}
 	}
 	required, _ := ampBranchPasswordRequired(snap, pool, clusterName, parent)
@@ -175,6 +176,10 @@ func (f ampForkParent) needsWriter(forkPointGiven bool) bool {
 // noWriterError says what a fork of a parent without a read_write endpoint needs.
 func (f ampForkParent) noWriterError(clusterName, parent string) error {
 	hint := ampParentEndpointHint(parent)
+	if f.needsPassword && !f.exists {
+		return fmt.Errorf("branch %s of cluster %s does not exist yet, so the cluster has no password yet, "+
+			"and AMP does not fork a branch without one. If this configuration creates the cluster, create %s", parent, clusterName, hint)
+	}
 	if f.needsPassword {
 		return fmt.Errorf("branch %s of cluster %s has no read_write endpoint, so the cluster has no password yet, "+
 			"and AMP does not fork a branch without one. Create %s", parent, clusterName, hint)
@@ -215,7 +220,15 @@ func checkAmpParentEndpointID(f ampForkParent, pool, clusterName, parent, id str
 			return fmt.Errorf("parent_endpoint_id %s is endpoint %s of branch %s, not of %s, which this branch is forked from",
 				id, endpoint, names[0], parent)
 		}
-		if o.ID != ampKindEndpoint+"/"+f.writer {
+		// The role is the endpoint's own: the parent's writer may be another endpoint, as while
+		// this one is being deleted.
+		declared, ok := findAmpDesired(f.env.Desired, ampKindEndpoint, strings.TrimPrefix(o.ID, ampKindEndpoint+"/"))
+		if !ok {
+			return fmt.Errorf("parent_endpoint_id %s is endpoint %s of branch %s, which is being deleted", id, endpoint, parent)
+		}
+		var spec ampEndpointSpec
+		_ = json.Unmarshal(declared.Spec, &spec)
+		if role := spec.Role; role != ampRoleReadWrite && (role != "" || o.Attrs["role"] != ampRoleReadWrite) {
 			return fmt.Errorf("parent_endpoint_id %s is endpoint %s of branch %s, which is not read_write. "+
 				"AMP forks a branch from its parent's read_write endpoint", id, endpoint, parent)
 		}
@@ -261,7 +274,7 @@ func checkAmpParentEndpointPlan(ctx context.Context, p provider, req resource.Mo
 	// A cluster whose ID, environment or storage pool is not known yet does not exist yet, and
 	// neither does anything in it.
 	var forkParent ampForkParent
-	pool := ""
+	pool, located := "", false
 	if !clusterID.IsUnknown() && !environmentId.IsUnknown() && !storagePool.IsUnknown() {
 		accountId, ok, _ := getAccountId(ctx, p.client)
 		if !ok {
@@ -272,11 +285,17 @@ func checkAmpParentEndpointPlan(ctx context.Context, p provider, req resource.Mo
 		if err != nil {
 			return diags
 		}
-		pool = scope.pool()
+		pool, located = scope.pool(), true
 		forkParent = ampForkParentOf(snap, pool, clusterName.ValueString(), parent)
 	}
+	// A main that does not exist yet is that of a cluster that does not, which has no password.
+	if !forkParent.exists && parent == ampDefaultBranch {
+		forkParent.needsPassword = true
+	}
 	if !endpointID.IsNull() {
-		if forkParent.exists {
+		// An ID that is known is that of an endpoint that exists, so it is checked also when the
+		// parent does not: it cannot be the endpoint of a branch that is not there yet.
+		if located {
 			if err := checkAmpParentEndpointID(forkParent, pool, clusterName.ValueString(), parent, endpointID.ValueString()); err != nil {
 				diags.AddAttributeError(path.Root("parent_endpoint_id"), "Not the parent's read_write endpoint", err.Error())
 			}
@@ -409,7 +428,10 @@ func (r *resourceAmpBranch) Schema(_ context.Context, _ resource.SchemaRequest, 
 			"Set it to that ybm_amp_endpoint's endpoint_id when the endpoint is created in the same apply as this branch: " +
 			"the branch is then created after it. Required when the parent branch has no read_write endpoint yet, " +
 			"unless fork_point_lsn is given and the cluster has its password. Used only to create the branch: " +
-			"a later change to it, or to the endpoint, changes nothing in the branch.",
+			"a later change to it, or to the endpoint, changes nothing in the branch, and shows as an in-place update, " +
+			"as it does for an imported branch. While it refers to the endpoint, the branch depends on it: " +
+			"terraform destroy -target of the endpoint destroys the branch too, with its data. " +
+			"To avoid that, remove the attribute once the branch exists.",
 		Optional: true,
 	}
 	attributes["pg_settings"] = ampPgSettingsAttribute("PostgreSQL settings of the branch, such as work_mem. They apply to every endpoint on the branch; " +
