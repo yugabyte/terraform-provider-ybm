@@ -168,6 +168,12 @@ func (p *provider) Resources(_ context.Context) []func() resource.Resource {
 		newResourceDbAuditLogging,
 		newResourcePitrConfig,
 		newResourcePitrClone,
+		newResourceAmpCluster,
+		newResourceByocEnvironment,
+		newResourceByocStoragePool,
+		newResourceByocCluster,
+		newResourceAmpBranch,
+		newResourceAmpEndpoint,
 	}
 
 	// Add DR config resource only if the feature flag is enabled
@@ -178,18 +184,6 @@ func (p *provider) Resources(_ context.Context) []func() resource.Resource {
 	// Add autoscaler policy resource only if the feature flag is enabled
 	if fflags.IsFeatureFlagEnabled(fflags.Autoscaling) {
 		resources = append(resources, newResourceAutoscalerPolicy)
-	}
-
-	// Add the Aeon PG resources only if the feature flag is enabled
-	if fflags.IsFeatureFlagEnabled(fflags.AMP) {
-		resources = append(resources,
-			newResourceAmpCluster,
-			newResourceByocEnvironment,
-			newResourceByocStoragePool,
-			newResourceByocCluster,
-			newResourceAmpBranch,
-			newResourceAmpEndpoint,
-		)
 	}
 
 	return resources
