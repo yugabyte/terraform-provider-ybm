@@ -221,23 +221,36 @@ var _ resource.ResourceWithModifyPlan = &resourceAutoscalerPolicy{}
 
 var errAutoscalerPolicyNotFound = errors.New("autoscaler policy not found")
 
-// ModifyPlan emits the ignore_num_nodes_changes drift warning during terraform plan
-// (and again during apply) when the planned policy status is ACTIVE.
+// ModifyPlan warns when this plan activates a policy on a region whose ybm_cluster does not set
+// ignore_num_nodes_changes = true, so that customers learn about it before any drift happens. Once
+// the policy is ACTIVE, ybm_cluster gives the warning.
 func (r resourceAutoscalerPolicy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	resp.Plan = req.Plan
-
 	// Destroy plans have a null planned state.
 	if req.Plan.Raw.IsNull() {
 		return
 	}
 
-	var status types.String
+	var clusterID, region, clusterType, status types.String
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("cluster_id"), &clusterID)...)
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("region"), &region)...)
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("type"), &clusterType)...)
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("status"), &status)...)
-	if resp.Diagnostics.HasError() || !autoscalerStatusSpecified(status) {
+	// Read replicas have no ignore_num_nodes_changes setting.
+	if resp.Diagnostics.HasError() || status.ValueString() != "ACTIVE" || clusterType.ValueString() != "PRIMARY" {
 		return
 	}
 
-	appendAutoscalerDriftWarning(&resp.Diagnostics, status.ValueString())
+	if !req.State.Raw.IsNull() {
+		var stateStatus types.String
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("status"), &stateStatus)...)
+		if resp.Diagnostics.HasError() || stateStatus.ValueString() == "ACTIVE" {
+			return
+		}
+	}
+
+	if r.p.plannedRegions.lacksIgnore(clusterID.ValueString(), region.ValueString()) {
+		addAutoscalerDriftWarning(&resp.Diagnostics, []string{region.ValueString()})
+	}
 }
 
 type autoscalerPolicyPathParams struct {
