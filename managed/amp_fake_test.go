@@ -643,7 +643,6 @@ func (h *tfHarness) keepPrivate(state tftypes.Value, private []byte) {
 
 func newTfHarness(t *testing.T) *tfHarness {
 	t.Helper()
-	t.Setenv("YBM_FF_AMP", "true")
 	ampPollInterval = time.Millisecond
 	t.Cleanup(func() { ampPollInterval = 10 * time.Second })
 	fastByocConflictRetries(t)
