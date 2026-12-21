@@ -5,10 +5,21 @@
 package managed
 
 import (
+	"context"
+	"net/http"
 	"testing"
 
+	gomock "github.com/golang/mock/gomock"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mocks "github.com/yugabyte/terraform-provider-ybm/mock_yugabytedb_managed_go_client_internal"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
+)
+
+const (
+	testVpcAccountID = "test-account-id"
+	testVpcProjectID = "test-project-id"
+	testVpcID        = "test-vpc-id"
 )
 
 func vpcRegionSpec(region, cidr string) openapiclient.VpcRegionSpec {
@@ -16,6 +27,86 @@ func vpcRegionSpec(region, cidr string) openapiclient.VpcRegionSpec {
 	spec.SetRegion(region)
 	spec.SetCidr(cidr)
 	return spec
+}
+
+// plannedRegion is a region_cidr_info element as Terraform plans it for a create.
+func plannedRegion(region, cidr string) VPCRegionInfo {
+	return VPCRegionInfo{
+		Region: types.StringValue(region),
+		CIDR:   types.StringValue(cidr),
+	}
+}
+
+// createVPC runs Create for a VPC planned with regions. It expects the API to be sent requested
+// as the region specs, and answers every read of the VPC with returned.
+func createVPC(t *testing.T, cloud string, regions []VPCRegionInfo, requested, returned []openapiclient.VpcRegionSpec) (VPC, *resource.CreateResponse) {
+	t.Helper()
+	ctx := context.Background()
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+	mockNetworkApi := mocks.NewMockNetworkApi(mockCtrl)
+	mockAccountApi := mocks.NewMockAccountApi(mockCtrl)
+	cfg := openapiclient.NewConfiguration()
+	apiClient := openapiclient.NewAPIClient(cfg)
+	apiClient.NetworkApi = mockNetworkApi
+	apiClient.AccountApi = mockAccountApi
+	r := resourceVPC{p: provider{configured: true, client: apiClient}}
+	httpOK := &http.Response{Status: "200 OK", StatusCode: 200}
+
+	accountRequest := getCurrentAccountRequest(ctx, cfg, mockAccountApi)
+	mockAccountApi.EXPECT().GetCurrentAccount(ctx).Return(*accountRequest).AnyTimes()
+	mockAccountApi.EXPECT().GetCurrentAccountExecute(*accountRequest).Return(*getCurrentAccountResponse(testVpcAccountID, testVpcProjectID), httpOK, nil).AnyTimes()
+
+	testClient := openapiclient.NewAPIClient(cfg)
+	createRequest := testClient.NetworkApi.CreateVpc(ctx, testVpcAccountID, testVpcProjectID)
+	createRequest.ApiService = mockNetworkApi
+	expected := createRequest.SingleTenantVpcRequest(*openapiclient.NewSingleTenantVpcRequest(
+		*openapiclient.NewSingleTenantVpcSpec("test-vpc", openapiclient.CloudEnum(cloud), requested)))
+
+	info := *openapiclient.NewSingleTenantVpcDataResponseInfo(testVpcID, []string{}, []string{}, openapiclient.VPCStateEnum("ACTIVE"))
+	info.SetExternalVpcId("vpc-0123")
+	vpcResponse := openapiclient.NewSingleTenantVpcResponse()
+	vpcResponse.SetData(*openapiclient.NewSingleTenantVpcDataResponse(
+		*openapiclient.NewSingleTenantVpcSpec("test-vpc", openapiclient.CloudEnum(cloud), returned), info))
+
+	getRequest := testClient.NetworkApi.GetSingleTenantVpc(ctx, testVpcAccountID, testVpcProjectID, testVpcID)
+	getRequest.ApiService = mockNetworkApi
+
+	mockNetworkApi.EXPECT().CreateVpc(ctx, testVpcAccountID, testVpcProjectID).Return(createRequest).Times(1)
+	mockNetworkApi.EXPECT().CreateVpcExecute(expected).Return(*vpcResponse, httpOK, nil).Times(1)
+	mockNetworkApi.EXPECT().GetSingleTenantVpc(ctx, testVpcAccountID, testVpcProjectID, testVpcID).Return(getRequest).AnyTimes()
+	mockNetworkApi.EXPECT().GetSingleTenantVpcExecute(getRequest).Return(*vpcResponse, httpOK, nil).AnyTimes()
+
+	schema, diags := resourceSchema(ctx, &resourceVPC{})
+	if diags.HasError() {
+		t.Fatalf("schema: %v", diags)
+	}
+	req := resource.CreateRequest{}
+	req.Plan.Schema = schema
+	resp := &resource.CreateResponse{}
+	resp.State.Schema = schema
+	if diags := req.Plan.Set(ctx, &VPC{
+		AccountID:      types.StringUnknown(),
+		ProjectID:      types.StringUnknown(),
+		VPCID:          types.StringUnknown(),
+		Name:           types.StringValue("test-vpc"),
+		Cloud:          types.StringValue(cloud),
+		GlobalCIDR:     types.StringUnknown(),
+		ExternalVPCID:  types.StringUnknown(),
+		RegionCIDRInfo: regions,
+	}); diags.HasError() {
+		t.Fatalf("plan: %v", diags)
+	}
+
+	r.Create(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("create: %v", resp.Diagnostics)
+	}
+	var state VPC
+	if diags := resp.State.Get(ctx, &state); diags.HasError() {
+		t.Fatalf("state: %v", diags)
+	}
+	return state, resp
 }
 
 func requireRegions(t *testing.T, got []VPCRegionInfo, want []VPCRegionInfo) {
@@ -30,6 +121,29 @@ func requireRegions(t *testing.T, got []VPCRegionInfo, want []VPCRegionInfo) {
 	}
 }
 
+// The regions keep their configured order although the API returns them sorted: a different
+// order would be an inconsistent result after apply.
+func TestCreateVPCKeepsConfiguredRegionOrder(t *testing.T) {
+	state, _ := createVPC(t, "GCP",
+		[]VPCRegionInfo{
+			plannedRegion("us-west2", "10.9.0.0/24"),
+			plannedRegion("europe-central2", "10.231.0.0/24"),
+		},
+		[]openapiclient.VpcRegionSpec{
+			vpcRegionSpec("us-west2", "10.9.0.0/24"),
+			vpcRegionSpec("europe-central2", "10.231.0.0/24"),
+		},
+		[]openapiclient.VpcRegionSpec{
+			vpcRegionSpec("europe-central2", "10.231.0.0/24"),
+			vpcRegionSpec("us-west2", "10.9.0.0/24"),
+		},
+	)
+	requireRegions(t, state.RegionCIDRInfo, []VPCRegionInfo{
+		{Region: types.StringValue("us-west2"), CIDR: types.StringValue("10.9.0.0/24")},
+		{Region: types.StringValue("europe-central2"), CIDR: types.StringValue("10.231.0.0/24")},
+	})
+}
+
 // A read maps the region and the cidr of each region spec the API returns.
 func TestVPCRegionInfoFromSpec(t *testing.T) {
 	got := vpcRegionInfoFromSpec(vpcRegionSpec("us-east-1", "10.231.0.0/24"))
@@ -37,4 +151,31 @@ func TestVPCRegionInfoFromSpec(t *testing.T) {
 		Region: types.StringValue("us-east-1"),
 		CIDR:   types.StringValue("10.231.0.0/24"),
 	}})
+}
+
+func TestKeepRegionOrder(t *testing.T) {
+	read := []VPCRegionInfo{
+		{Region: types.StringValue("a"), CIDR: types.StringValue("10.0.0.0/24")},
+		{Region: types.StringValue("b"), CIDR: types.StringValue("10.1.0.0/24")},
+	}
+	reversed := []VPCRegionInfo{
+		plannedRegion("b", "10.1.0.0/24"),
+		plannedRegion("a", "10.0.0.0/24"),
+	}
+
+	t.Run("same regions keep the prior order", func(t *testing.T) {
+		requireRegions(t, keepRegionOrder(read, reversed), []VPCRegionInfo{read[1], read[0]})
+	})
+	t.Run("another cidr gives the regions as read", func(t *testing.T) {
+		prior := []VPCRegionInfo{reversed[0], plannedRegion("a", "10.9.0.0/24")}
+		requireRegions(t, keepRegionOrder(read, prior), read)
+	})
+	t.Run("another number of regions gives the regions as read", func(t *testing.T) {
+		requireRegions(t, keepRegionOrder(read, reversed[:1]), read)
+	})
+	t.Run("no regions on either side keep the prior value", func(t *testing.T) {
+		if got := keepRegionOrder([]VPCRegionInfo{}, nil); got != nil {
+			t.Errorf("got %v, want nil", got)
+		}
+	})
 }

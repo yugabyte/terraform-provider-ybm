@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"sort"
 	"time"
 
@@ -268,11 +267,9 @@ func (r resourceVPC) Create(ctx context.Context, req resource.CreateRequest, res
 		vpc.RegionCIDRInfo = nil
 	}
 
-	// We want to keep the order,  so if there are the same we use the one in the state
-	if isEqual(vpc.RegionCIDRInfo, plan.RegionCIDRInfo) {
-		if cloud != "AZURE" {
-			vpc.RegionCIDRInfo = plan.RegionCIDRInfo
-		}
+	// Keep the configured order of the regions, which the API returns sorted.
+	if cloud != "AZURE" {
+		vpc.RegionCIDRInfo = keepRegionOrder(vpc.RegionCIDRInfo, plan.RegionCIDRInfo)
 	}
 	diags := resp.State.Set(ctx, &vpc)
 	resp.Diagnostics.Append(diags...)
@@ -338,10 +335,8 @@ func (r resourceVPC) Read(ctx context.Context, req resource.ReadRequest, resp *r
 		resp.Diagnostics.AddError("Unable to read the state of the VPC", message)
 		return
 	}
-	// We want to keep the order,  so if there are the same we use the one in the state
-	if isEqual(vpc.RegionCIDRInfo, state.RegionCIDRInfo) {
-		vpc.RegionCIDRInfo = state.RegionCIDRInfo
-	}
+	// Keep the order of the regions in the state, which the API returns sorted.
+	vpc.RegionCIDRInfo = keepRegionOrder(vpc.RegionCIDRInfo, state.RegionCIDRInfo)
 	diags := resp.State.Set(ctx, &vpc)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -401,21 +396,6 @@ func (r resourceVPC) ImportState(ctx context.Context, req resource.ImportStateRe
 	resp.State.SetAttribute(ctx, path.Root("vpc_id"), req.ID)
 }
 
-func isEqual(x []VPCRegionInfo, y []VPCRegionInfo) bool {
-	eqCtr := 0
-	for _, a := range x {
-		for _, b := range y {
-			if reflect.DeepEqual(a, b) {
-				eqCtr++
-			}
-		}
-	}
-	if eqCtr != len(x) || len(y) != len(x) {
-		return false
-	}
-	return true
-}
-
 // vpcRegionInfosFromSpecs maps the region specs of a VPC that the API returned, sorted by region.
 func vpcRegionInfosFromSpecs(specs []openapiclient.VpcRegionSpec) []VPCRegionInfo {
 	regionInfo := make([]VPCRegionInfo, len(specs))
@@ -434,4 +414,30 @@ func vpcRegionInfoFromSpec(spec openapiclient.VpcRegionSpec) VPCRegionInfo {
 		Region: types.StringValue(spec.GetRegion()),
 		CIDR:   types.StringValue(spec.GetCidr()),
 	}
+}
+
+// keepRegionOrder returns the regions read from the API in the order of prior, the planned or
+// state value, when both have the same regions with the same cidr. Otherwise it returns them as
+// read. The values always come from what was read.
+func keepRegionOrder(read, prior []VPCRegionInfo) []VPCRegionInfo {
+	if len(read) == 0 && len(prior) == 0 {
+		return prior
+	}
+	if len(read) != len(prior) {
+		return read
+	}
+	byRegion := make(map[string]VPCRegionInfo, len(read))
+	for _, info := range read {
+		byRegion[info.Region.ValueString()] = info
+	}
+	kept := make([]VPCRegionInfo, len(prior))
+	for i, p := range prior {
+		info, ok := byRegion[p.Region.ValueString()]
+		if !ok || !p.Region.Equal(info.Region) || !p.CIDR.Equal(info.CIDR) {
+			return read
+		}
+		delete(byRegion, p.Region.ValueString())
+		kept[i] = info
+	}
+	return kept
 }
