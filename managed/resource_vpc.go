@@ -8,10 +8,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -23,6 +25,9 @@ import (
 	retry "github.com/sethvargo/go-retry"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
+
+// awsZoneIDPattern is the API's pattern for an AWS availability zone ID, such as use1-az1.
+var awsZoneIDPattern = regexp.MustCompile(`^[a-z0-9]+-az[0-9]+$`)
 
 // vpcZoneAttrTypes are the attributes of one of a VPC region's zones.
 var vpcZoneAttrTypes = map[string]attr.Type{
@@ -94,6 +99,9 @@ func (r *resourceVPC) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 							Validators: []validator.List{
 								listvalidator.SizeAtLeast(1),
 								listvalidator.UniqueValues(),
+								listvalidator.ValueStringsAre(stringvalidator.RegexMatches(awsZoneIDPattern,
+									"must be an availability zone ID such as use1-az1, not a zone name such as us-east-1a; "+
+										"see the ybm_vpc_zone_ids data source")),
 							},
 						},
 						"zones": schema.ListNestedAttribute{
