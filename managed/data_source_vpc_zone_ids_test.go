@@ -6,7 +6,9 @@ package managed
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	gomock "github.com/golang/mock/gomock"
@@ -18,8 +20,8 @@ import (
 )
 
 // readVPCZoneIDs reads ybm_vpc_zone_ids for region, with the API answering the zone IDs request
-// with data.
-func readVPCZoneIDs(t *testing.T, region string, data openapiclient.AwsVpcZoneIdsData) *datasource.ReadResponse {
+// with data or err.
+func readVPCZoneIDs(t *testing.T, region string, data *openapiclient.AwsVpcZoneIdsData, err error) *datasource.ReadResponse {
 	t.Helper()
 	ctx := context.Background()
 	mockCtrl := gomock.NewController(t)
@@ -41,9 +43,11 @@ func readVPCZoneIDs(t *testing.T, region string, data openapiclient.AwsVpcZoneId
 	request := testClient.NetworkApi.ListAwsVpcZoneIds(ctx, testVpcAccountID, testVpcProjectID, region)
 	request.ApiService = mockNetworkApi
 	response := openapiclient.NewAwsVpcZoneIdsResponse()
-	response.SetData(data)
+	if data != nil {
+		response.SetData(*data)
+	}
 	mockNetworkApi.EXPECT().ListAwsVpcZoneIds(ctx, testVpcAccountID, testVpcProjectID, region).Return(request).Times(1)
-	mockNetworkApi.EXPECT().ListAwsVpcZoneIdsExecute(request).Return(*response, nil, nil).Times(1)
+	mockNetworkApi.EXPECT().ListAwsVpcZoneIdsExecute(request).Return(*response, nil, err).Times(1)
 
 	schemaResp := &datasource.SchemaResponse{}
 	d.Schema(ctx, datasource.SchemaRequest{}, schemaResp)
@@ -65,7 +69,7 @@ func readVPCZoneIDs(t *testing.T, region string, data openapiclient.AwsVpcZoneId
 // chosen.
 func TestReadVPCZoneIDs(t *testing.T) {
 	zones := zoneMappings("use1-az4", "us-east-1a", "use1-az1", "us-east-1b", "use1-az2", "us-east-1c")
-	resp := readVPCZoneIDs(t, "us-east-1", *openapiclient.NewAwsVpcZoneIdsData(zones, 3))
+	resp := readVPCZoneIDs(t, "us-east-1", openapiclient.NewAwsVpcZoneIdsData(zones, 3), nil)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("read: %v", resp.Diagnostics)
 	}
@@ -81,6 +85,16 @@ func TestReadVPCZoneIDs(t *testing.T) {
 	}
 	if got.MaxZones.ValueInt64() != 3 {
 		t.Errorf("got max_zones %v, want 3", got.MaxZones)
+	}
+}
+
+func TestReadVPCZoneIDsError(t *testing.T) {
+	resp := readVPCZoneIDs(t, "us-east-1", nil, errors.New("400 Bad Request"))
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("got no error")
+	}
+	if summary := resp.Diagnostics.Errors()[0].Summary(); !strings.Contains(summary, "us-east-1") {
+		t.Errorf("got summary %q, want it to name the region", summary)
 	}
 }
 
