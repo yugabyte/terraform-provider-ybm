@@ -7,12 +7,14 @@ package managed
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 
 	gomock "github.com/golang/mock/gomock"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	mocks "github.com/yugabyte/terraform-provider-ybm/mock_yugabytedb_managed_go_client_internal"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
@@ -256,4 +258,39 @@ func TestKeepRegionOrder(t *testing.T) {
 			t.Errorf("got %v, want nil", got)
 		}
 	})
+}
+
+func vpcConfig(cloud interface{}, region map[string]interface{}) map[string]interface{} {
+	return map[string]interface{}{
+		"name":             "test-vpc",
+		"cloud":            cloud,
+		"region_cidr_info": []map[string]interface{}{region},
+	}
+}
+
+func TestVPCZoneIDsValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		config  map[string]interface{}
+		wantErr string
+	}{
+		{"empty", vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{}}), "at least 1"},
+		{"valid", vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az4", "use1-az1"}}), ""},
+	}
+	h := newTfHarness(t)
+	prior := tftypes.NewValue(h.resourceType("ybm_vpc"), nil)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res := h.with(t).plan("ybm_vpc", prior, c.config)
+			if c.wantErr == "" {
+				if hasErrors(res.diags) {
+					t.Fatalf("unexpected errors: %s", diagText(res.diags))
+				}
+				return
+			}
+			if !hasErrors(res.diags) || !strings.Contains(diagText(res.diags), c.wantErr) {
+				t.Fatalf("got %q, want an error containing %q", diagText(res.diags), c.wantErr)
+			}
+		})
+	}
 }
