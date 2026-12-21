@@ -93,6 +93,7 @@ func (r *resourceVPC) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 							Optional:    true,
 							Validators: []validator.List{
 								listvalidator.SizeAtLeast(1),
+								listvalidator.UniqueValues(),
 							},
 						},
 						"zones": schema.ListNestedAttribute{

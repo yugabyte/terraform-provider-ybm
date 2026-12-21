@@ -275,6 +275,7 @@ func TestVPCZoneIDsValidation(t *testing.T) {
 		wantErr string
 	}{
 		{"empty", vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{}}), "at least 1"},
+		{"repeated", vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az1", "use1-az1"}}), "duplicate"},
 		{"valid", vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az4", "use1-az1"}}), ""},
 	}
 	h := newTfHarness(t)
