@@ -22,6 +22,19 @@ import (
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
 
+// vpcZoneAttrTypes are the attributes of one of a VPC region's zones.
+var vpcZoneAttrTypes = map[string]attr.Type{
+	"zone_id":   types.StringType,
+	"zone_name": types.StringType,
+}
+
+const (
+	vpcZonesDescription = "AWS only. The availability zones chosen for this VPC, as the zone ID and the zone name in " +
+		"YugabyteDB Aeon's AWS account. Null when YugabyteDB Aeon chose the zones."
+	vpcZoneIDDescription   = "The availability zone ID, for example use1-az1."
+	vpcZoneNameDescription = "The availability zone name in YugabyteDB Aeon's AWS account, for example us-east-1b."
+)
+
 func (r *resourceVPC) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: `The resource to create a VPC in YugabyteDB Aeon.`,
@@ -67,6 +80,22 @@ func (r *resourceVPC) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 						"cidr": schema.StringAttribute{
 							Computed: true,
 							Optional: true,
+						},
+						"zones": schema.ListNestedAttribute{
+							Description: vpcZonesDescription,
+							Computed:    true,
+							NestedObject: schema.NestedAttributeObject{
+								Attributes: map[string]schema.Attribute{
+									"zone_id": schema.StringAttribute{
+										Description: vpcZoneIDDescription,
+										Computed:    true,
+									},
+									"zone_name": schema.StringAttribute{
+										Description: vpcZoneNameDescription,
+										Computed:    true,
+									},
+								},
+							},
 						},
 					},
 				},
@@ -408,17 +437,36 @@ func vpcRegionInfosFromSpecs(specs []openapiclient.VpcRegionSpec) []VPCRegionInf
 	return regionInfo
 }
 
-// vpcRegionInfoFromSpec maps a region spec of a VPC that the API returned.
+// vpcRegionInfoFromSpec maps a region spec of a VPC that the API returned. Its zones are null
+// when YugabyteDB Aeon chose them.
 func vpcRegionInfoFromSpec(spec openapiclient.VpcRegionSpec) VPCRegionInfo {
-	return VPCRegionInfo{
+	info := VPCRegionInfo{
 		Region: types.StringValue(spec.GetRegion()),
 		CIDR:   types.StringValue(spec.GetCidr()),
+		Zones:  types.ListNull(types.ObjectType{AttrTypes: vpcZoneAttrTypes}),
 	}
+	if zones := spec.GetZones(); len(zones) > 0 {
+		info.Zones = vpcZonesValue(zones)
+	}
+	return info
+}
+
+// vpcZonesValue maps availability zones, in their order, to a list of zone_id and zone_name.
+func vpcZonesValue(zones []openapiclient.AvailabilityZoneMapping) types.List {
+	values := make([]attr.Value, len(zones))
+	for i, zone := range zones {
+		values[i] = types.ObjectValueMust(vpcZoneAttrTypes, map[string]attr.Value{
+			"zone_id":   types.StringValue(zone.GetZoneId()),
+			"zone_name": types.StringValue(zone.GetZoneName()),
+		})
+	}
+	return types.ListValueMust(types.ObjectType{AttrTypes: vpcZoneAttrTypes}, values)
 }
 
 // keepRegionOrder returns the regions read from the API in the order of prior, the planned or
 // state value, when both have the same regions with the same cidr. Otherwise it returns them as
-// read. The values always come from what was read.
+// read. The values always come from what was read, so that the computed zones, unknown in a
+// plan, are known.
 func keepRegionOrder(read, prior []VPCRegionInfo) []VPCRegionInfo {
 	if len(read) == 0 && len(prior) == 0 {
 		return prior

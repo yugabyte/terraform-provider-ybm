@@ -89,6 +89,18 @@ Optional:
 - `cidr` (String)
 - `region` (String)
 
+Read-Only:
+
+- `zones` (Attributes List) AWS only. The availability zones chosen for this VPC, as the zone ID and the zone name in YugabyteDB Aeon's AWS account. Null when YugabyteDB Aeon chose the zones. (see [below for nested schema](#nestedatt--region_cidr_info--zones))
+
+<a id="nestedatt--region_cidr_info--zones"></a>
+### Nested Schema for `region_cidr_info.zones`
+
+Read-Only:
+
+- `zone_id` (String) The availability zone ID, for example use1-az1.
+- `zone_name` (String) The availability zone name in YugabyteDB Aeon's AWS account, for example us-east-1b.
+
 ## Import
 
 Import is supported using the following syntax:

@@ -61,6 +61,22 @@ func (r *dataVPCType) Schema(_ context.Context, _ datasource.SchemaRequest, resp
 							Optional: true,
 							Computed: true,
 						},
+						"zones": schema.ListNestedAttribute{
+							Description: vpcZonesDescription,
+							Computed:    true,
+							NestedObject: schema.NestedAttributeObject{
+								Attributes: map[string]schema.Attribute{
+									"zone_id": schema.StringAttribute{
+										Description: vpcZoneIDDescription,
+										Computed:    true,
+									},
+									"zone_name": schema.StringAttribute{
+										Description: vpcZoneNameDescription,
+										Computed:    true,
+									},
+								},
+							},
+						},
 					},
 				},
 			},

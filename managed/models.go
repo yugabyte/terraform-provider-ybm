@@ -266,6 +266,7 @@ type VPC struct {
 type VPCRegionInfo struct {
 	Region types.String `tfsdk:"region"`
 	CIDR   types.String `tfsdk:"cidr"`
+	Zones  types.List   `tfsdk:"zones"`
 }
 
 type ReadReplicas struct {
