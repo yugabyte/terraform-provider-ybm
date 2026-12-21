@@ -8,7 +8,6 @@ package managed
 import (
 	"context"
 	"fmt"
-	"sort"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -210,19 +209,7 @@ func dataSourceVPCRead(ctx context.Context, accountId string, projectId string, 
 	}
 
 	if v, ok := vpcResp.Spec.GetRegionSpecsOk(); ok {
-		regionInfo := make([]VPCRegionInfo, len(*v))
-		for index, info := range *v {
-			region := info.GetRegion()
-			cidr := info.GetCidr()
-			regionInfo[index] = VPCRegionInfo{
-				Region: types.StringValue(region),
-				CIDR:   types.StringValue(cidr),
-			}
-		}
-		sort.Slice(regionInfo, func(i, j int) bool {
-			return string(regionInfo[i].Region.ValueString()) < string(regionInfo[j].Region.ValueString())
-		})
-		vpc.RegionCIDRInfo = regionInfo
+		vpc.RegionCIDRInfo = vpcRegionInfosFromSpecs(*v)
 	}
 	return vpc, nil
 }

@@ -320,19 +320,7 @@ func resourceVPCRead(vpcId string, apiClient *openapiclient.APIClient) (vpc VPC,
 	} else {
 		vpc.GlobalCIDR = types.StringNull()
 		if v, ok := vpcResp.Data.Spec.GetRegionSpecsOk(); ok {
-			regionInfo := make([]VPCRegionInfo, len(*v))
-			for index, info := range *v {
-				region := info.GetRegion()
-				cidr := info.GetCidr()
-				regionInfo[index] = VPCRegionInfo{
-					Region: types.StringValue(region),
-					CIDR:   types.StringValue(cidr),
-				}
-			}
-			sort.Slice(regionInfo, func(i, j int) bool {
-				return string(regionInfo[i].Region.ValueString()) < string(regionInfo[j].Region.ValueString())
-			})
-			vpc.RegionCIDRInfo = regionInfo
+			vpc.RegionCIDRInfo = vpcRegionInfosFromSpecs(*v)
 		}
 
 	}
@@ -426,4 +414,24 @@ func isEqual(x []VPCRegionInfo, y []VPCRegionInfo) bool {
 		return false
 	}
 	return true
+}
+
+// vpcRegionInfosFromSpecs maps the region specs of a VPC that the API returned, sorted by region.
+func vpcRegionInfosFromSpecs(specs []openapiclient.VpcRegionSpec) []VPCRegionInfo {
+	regionInfo := make([]VPCRegionInfo, len(specs))
+	for index, spec := range specs {
+		regionInfo[index] = vpcRegionInfoFromSpec(spec)
+	}
+	sort.Slice(regionInfo, func(i, j int) bool {
+		return regionInfo[i].Region.ValueString() < regionInfo[j].Region.ValueString()
+	})
+	return regionInfo
+}
+
+// vpcRegionInfoFromSpec maps a region spec of a VPC that the API returned.
+func vpcRegionInfoFromSpec(spec openapiclient.VpcRegionSpec) VPCRegionInfo {
+	return VPCRegionInfo{
+		Region: types.StringValue(spec.GetRegion()),
+		CIDR:   types.StringValue(spec.GetCidr()),
+	}
 }
