@@ -61,6 +61,11 @@ func (r *dataVPCType) Schema(_ context.Context, _ datasource.SchemaRequest, resp
 							Optional: true,
 							Computed: true,
 						},
+						"zone_ids": schema.ListAttribute{
+							Description: vpcZoneIDsReadDescription,
+							ElementType: types.StringType,
+							Computed:    true,
+						},
 						"zones": schema.ListNestedAttribute{
 							Description: vpcZonesDescription,
 							Computed:    true,

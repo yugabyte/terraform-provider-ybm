@@ -29,6 +29,8 @@ var vpcZoneAttrTypes = map[string]attr.Type{
 }
 
 const (
+	vpcZoneIDsReadDescription = "AWS only. The availability zone IDs the VPC's subnets were created in, in the order they were given. " +
+		"Null when YugabyteDB Aeon chose the zones."
 	vpcZonesDescription = "AWS only. The availability zones chosen for this VPC, as the zone ID and the zone name in " +
 		"YugabyteDB Aeon's AWS account. Null when YugabyteDB Aeon chose the zones."
 	vpcZoneIDDescription   = "The availability zone ID, for example use1-az1."
@@ -80,6 +82,11 @@ func (r *resourceVPC) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 						"cidr": schema.StringAttribute{
 							Computed: true,
 							Optional: true,
+						},
+						"zone_ids": schema.ListAttribute{
+							Description: vpcZoneIDsReadDescription,
+							ElementType: types.StringType,
+							Computed:    true,
 						},
 						"zones": schema.ListNestedAttribute{
 							Description: vpcZonesDescription,
@@ -437,15 +444,22 @@ func vpcRegionInfosFromSpecs(specs []openapiclient.VpcRegionSpec) []VPCRegionInf
 	return regionInfo
 }
 
-// vpcRegionInfoFromSpec maps a region spec of a VPC that the API returned. Its zones are null
-// when YugabyteDB Aeon chose them.
+// vpcRegionInfoFromSpec maps a region spec of a VPC that the API returned. The API never returns
+// zone_ids, so they are the IDs of the zones it returns, in their order, which is the order they
+// were requested in. Both are null when YugabyteDB Aeon chose the zones.
 func vpcRegionInfoFromSpec(spec openapiclient.VpcRegionSpec) VPCRegionInfo {
 	info := VPCRegionInfo{
-		Region: types.StringValue(spec.GetRegion()),
-		CIDR:   types.StringValue(spec.GetCidr()),
-		Zones:  types.ListNull(types.ObjectType{AttrTypes: vpcZoneAttrTypes}),
+		Region:  types.StringValue(spec.GetRegion()),
+		CIDR:    types.StringValue(spec.GetCidr()),
+		ZoneIDs: types.ListNull(types.StringType),
+		Zones:   types.ListNull(types.ObjectType{AttrTypes: vpcZoneAttrTypes}),
 	}
 	if zones := spec.GetZones(); len(zones) > 0 {
+		ids := make([]attr.Value, len(zones))
+		for i, zone := range zones {
+			ids[i] = types.StringValue(zone.GetZoneId())
+		}
+		info.ZoneIDs = types.ListValueMust(types.StringType, ids)
 		info.Zones = vpcZonesValue(zones)
 	}
 	return info

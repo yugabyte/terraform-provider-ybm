@@ -50,6 +50,7 @@ Optional:
 
 Read-Only:
 
+- `zone_ids` (List of String) AWS only. The availability zone IDs the VPC's subnets were created in, in the order they were given. Null when YugabyteDB Aeon chose the zones.
 - `zones` (Attributes List) AWS only. The availability zones chosen for this VPC, as the zone ID and the zone name in YugabyteDB Aeon's AWS account. Null when YugabyteDB Aeon chose the zones. (see [below for nested schema](#nestedatt--region_cidr_info--zones))
 
 <a id="nestedatt--region_cidr_info--zones"></a>
