@@ -22,6 +22,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	retry "github.com/sethvargo/go-retry"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
@@ -124,6 +125,39 @@ func (r *resourceVPC) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 				},
 			},
 		},
+	}
+}
+
+var _ resource.ResourceWithValidateConfig = &resourceVPC{}
+
+// ValidateConfig refuses zone_ids for a cloud other than AWS. The server checks which zones may be
+// chosen and how many.
+func (r resourceVPC) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cloud types.String
+	var regions types.List
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("cloud"), &cloud)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("region_cidr_info"), &regions)...)
+	if resp.Diagnostics.HasError() || regions.IsNull() || regions.IsUnknown() {
+		return
+	}
+	for i, element := range regions.Elements() {
+		// A region can be wholly unknown here, for example when it comes from a for expression.
+		region, ok := element.(types.Object)
+		if !ok || region.IsNull() || region.IsUnknown() {
+			continue
+		}
+		var info VPCRegionInfo
+		resp.Diagnostics.Append(region.As(ctx, &info, basetypes.ObjectAsOptions{})...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if info.ZoneIDs.IsNull() {
+			continue
+		}
+		at := path.Root("region_cidr_info").AtListIndex(i).AtName("zone_ids")
+		if !cloud.IsNull() && !cloud.IsUnknown() && cloud.ValueString() != "AWS" {
+			resp.Diagnostics.AddAttributeError(at, "Zone IDs not supported", "zone_ids is supported only for AWS VPCs.")
+		}
 	}
 }
 
