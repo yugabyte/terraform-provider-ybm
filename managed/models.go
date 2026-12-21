@@ -270,6 +270,14 @@ type VPCRegionInfo struct {
 	Zones   types.List   `tfsdk:"zones"`
 }
 
+type VPCZoneIDs struct {
+	AccountID types.String `tfsdk:"account_id"`
+	ProjectID types.String `tfsdk:"project_id"`
+	Region    types.String `tfsdk:"region"`
+	Zones     types.List   `tfsdk:"zones"`
+	MaxZones  types.Int64  `tfsdk:"max_zones"`
+}
+
 type ReadReplicas struct {
 	AccountID        types.String      `tfsdk:"account_id"`
 	ProjectID        types.String      `tfsdk:"project_id"`
