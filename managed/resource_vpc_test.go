@@ -271,21 +271,29 @@ func vpcConfig(cloud interface{}, region map[string]interface{}) map[string]inte
 func TestVPCZoneIDsValidation(t *testing.T) {
 	cases := []struct {
 		name    string
+		flag    bool
 		config  map[string]interface{}
 		wantErr string
 	}{
-		{"not AWS", vpcConfig("GCP", map[string]interface{}{"region": "us-west2", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az1"}}), "supported only for AWS"},
-		{"empty", vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{}}), "at least 1"},
-		{"repeated", vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az1", "use1-az1"}}), "duplicate"},
-		{"zone name", vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"us-east-1a"}}), "not a zone name"},
-		{"upper case", vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"USE1-AZ1"}}), "not a zone name"},
-		{"valid", vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az4", "use1-az1"}}), ""},
-		{"unknown cloud", vpcConfig(unknown{}, map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az1"}}), ""},
+		{"flag off", false, vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az1"}}), "YBM_FF_AWS_VPC_ZONE_IDS=true"},
+		{"not AWS", true, vpcConfig("GCP", map[string]interface{}{"region": "us-west2", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az1"}}), "supported only for AWS"},
+		{"empty", true, vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{}}), "at least 1"},
+		{"repeated", true, vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az1", "use1-az1"}}), "duplicate"},
+		{"zone name", true, vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"us-east-1a"}}), "not a zone name"},
+		{"upper case", true, vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"USE1-AZ1"}}), "not a zone name"},
+		{"valid", true, vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az4", "use1-az1"}}), ""},
+		{"unknown cloud", true, vpcConfig(unknown{}, map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az1"}}), ""},
+		{"no zone_ids with the flag off", false, vpcConfig("GCP", map[string]interface{}{"region": "us-west2", "cidr": "10.231.0.0/24"}), ""},
 	}
 	h := newTfHarness(t)
 	prior := tftypes.NewValue(h.resourceType("ybm_vpc"), nil)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			if c.flag {
+				t.Setenv("YBM_FF_AWS_VPC_ZONE_IDS", "true")
+			} else {
+				t.Setenv("YBM_FF_AWS_VPC_ZONE_IDS", "")
+			}
 			res := h.with(t).plan("ybm_vpc", prior, c.config)
 			if c.wantErr == "" {
 				if hasErrors(res.diags) {

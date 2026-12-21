@@ -24,6 +24,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	retry "github.com/sethvargo/go-retry"
+	"github.com/yugabyte/terraform-provider-ybm/managed/fflags"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
 
@@ -130,8 +131,8 @@ func (r *resourceVPC) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 
 var _ resource.ResourceWithValidateConfig = &resourceVPC{}
 
-// ValidateConfig refuses zone_ids for a cloud other than AWS. The server checks which zones may be
-// chosen and how many.
+// ValidateConfig refuses zone_ids while the AWS_VPC_ZONE_IDS feature flag is off, and for a cloud
+// other than AWS. The server checks which zones may be chosen and how many.
 func (r resourceVPC) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var cloud types.String
 	var regions types.List
@@ -155,6 +156,12 @@ func (r resourceVPC) ValidateConfig(ctx context.Context, req resource.ValidateCo
 			continue
 		}
 		at := path.Root("region_cidr_info").AtListIndex(i).AtName("zone_ids")
+		if !fflags.IsFeatureFlagEnabled(fflags.AwsVpcZoneIds) {
+			resp.Diagnostics.AddAttributeError(at, "AWS VPC zone IDs feature disabled",
+				"The 'zone_ids' field is set in region_cidr_info, but the AWS_VPC_ZONE_IDS feature flag is disabled. "+
+					"Set YBM_FF_AWS_VPC_ZONE_IDS=true to enable it.")
+			continue
+		}
 		if !cloud.IsNull() && !cloud.IsUnknown() && cloud.ValueString() != "AWS" {
 			resp.Diagnostics.AddAttributeError(at, "Zone IDs not supported", "zone_ids is supported only for AWS VPCs.")
 		}

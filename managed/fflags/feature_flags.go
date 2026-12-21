@@ -18,6 +18,7 @@ const (
 	MultiZoneSupport     FeatureFlag = "MULTI_ZONE_SUPPORT"
 	MultiCloudSupport    FeatureFlag = "MULTI_CLOUD_SUPPORT"
 	Autoscaling          FeatureFlag = "AUTOSCALING"
+	AwsVpcZoneIds        FeatureFlag = "AWS_VPC_ZONE_IDS"
 )
 
 var flagEnabled = map[FeatureFlag]bool{
@@ -26,6 +27,7 @@ var flagEnabled = map[FeatureFlag]bool{
 	MultiZoneSupport:     false,
 	MultiCloudSupport:    true,
 	Autoscaling:          false,
+	AwsVpcZoneIds:        false,
 }
 
 func (f FeatureFlag) String() string {
