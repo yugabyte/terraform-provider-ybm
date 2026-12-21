@@ -41,10 +41,13 @@ func zoneMappings(pairs ...string) []openapiclient.AvailabilityZoneMapping {
 	return zones
 }
 
-func vpcRegionSpec(region, cidr string, zones []openapiclient.AvailabilityZoneMapping) openapiclient.VpcRegionSpec {
+func vpcRegionSpec(region, cidr string, zoneIDs []string, zones []openapiclient.AvailabilityZoneMapping) openapiclient.VpcRegionSpec {
 	spec := *openapiclient.NewVpcRegionSpecWithDefaults()
 	spec.SetRegion(region)
 	spec.SetCidr(cidr)
+	if zoneIDs != nil {
+		spec.SetZoneIds(zoneIDs)
+	}
 	if zones != nil {
 		spec.SetZones(zones)
 	}
@@ -147,21 +150,56 @@ func requireRegions(t *testing.T, got []VPCRegionInfo, want []VPCRegionInfo) {
 	}
 }
 
+// The zone IDs are sent in the order given, and the state holds them with the zones the server
+// chose, in that order.
+func TestCreateVPCWithZoneIDs(t *testing.T) {
+	zones := zoneMappings("use1-az4", "us-east-1a", "use1-az1", "us-east-1b")
+	state, _ := createVPC(t, "AWS",
+		[]VPCRegionInfo{plannedRegion("us-east-1", "10.231.0.0/24", zoneIDsValue("use1-az4", "use1-az1"))},
+		[]openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", []string{"use1-az4", "use1-az1"}, nil)},
+		[]openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, zones)},
+	)
+	requireRegions(t, state.RegionCIDRInfo, []VPCRegionInfo{{
+		Region:  types.StringValue("us-east-1"),
+		CIDR:    types.StringValue("10.231.0.0/24"),
+		ZoneIDs: zoneIDsValue("use1-az4", "use1-az1"),
+		Zones:   vpcZonesValue(zones),
+	}})
+	if state.VPCID.ValueString() != testVpcID || state.ExternalVPCID.ValueString() != "vpc-0123" {
+		t.Errorf("got vpc_id %v and external_vpc_id %v", state.VPCID, state.ExternalVPCID)
+	}
+}
+
+// Without zone_ids the request carries none, as before, and both zone attributes are null.
+func TestCreateVPCWithoutZoneIDs(t *testing.T) {
+	state, _ := createVPC(t, "AWS",
+		[]VPCRegionInfo{plannedRegion("us-east-1", "10.231.0.0/24", types.ListNull(types.StringType))},
+		[]openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, nil)},
+		[]openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, nil)},
+	)
+	requireRegions(t, state.RegionCIDRInfo, []VPCRegionInfo{{
+		Region:  types.StringValue("us-east-1"),
+		CIDR:    types.StringValue("10.231.0.0/24"),
+		ZoneIDs: types.ListNull(types.StringType),
+		Zones:   types.ListNull(vpcZoneObjectType),
+	}})
+}
+
 // The regions keep their configured order although the API returns them sorted and the planned
 // zones are unknown: a different order would be an inconsistent result after apply.
 func TestCreateVPCKeepsConfiguredRegionOrder(t *testing.T) {
 	state, _ := createVPC(t, "GCP",
 		[]VPCRegionInfo{
-			plannedRegion("us-west2", "10.9.0.0/24", types.ListUnknown(types.StringType)),
-			plannedRegion("europe-central2", "10.231.0.0/24", types.ListUnknown(types.StringType)),
+			plannedRegion("us-west2", "10.9.0.0/24", types.ListNull(types.StringType)),
+			plannedRegion("europe-central2", "10.231.0.0/24", types.ListNull(types.StringType)),
 		},
 		[]openapiclient.VpcRegionSpec{
-			vpcRegionSpec("us-west2", "10.9.0.0/24", nil),
-			vpcRegionSpec("europe-central2", "10.231.0.0/24", nil),
+			vpcRegionSpec("us-west2", "10.9.0.0/24", nil, nil),
+			vpcRegionSpec("europe-central2", "10.231.0.0/24", nil, nil),
 		},
 		[]openapiclient.VpcRegionSpec{
-			vpcRegionSpec("europe-central2", "10.231.0.0/24", nil),
-			vpcRegionSpec("us-west2", "10.9.0.0/24", nil),
+			vpcRegionSpec("europe-central2", "10.231.0.0/24", nil, nil),
+			vpcRegionSpec("us-west2", "10.9.0.0/24", nil, nil),
 		},
 	)
 	requireRegions(t, state.RegionCIDRInfo, []VPCRegionInfo{
@@ -174,7 +212,7 @@ func TestCreateVPCKeepsConfiguredRegionOrder(t *testing.T) {
 // never returns zone_ids.
 func TestVPCRegionInfoFromSpec(t *testing.T) {
 	zones := zoneMappings("use1-az4", "us-east-1a", "use1-az1", "us-east-1b")
-	got := vpcRegionInfoFromSpec(vpcRegionSpec("us-east-1", "10.231.0.0/24", zones))
+	got := vpcRegionInfoFromSpec(vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, zones))
 	requireRegions(t, []VPCRegionInfo{got}, []VPCRegionInfo{{
 		Region:  types.StringValue("us-east-1"),
 		CIDR:    types.StringValue("10.231.0.0/24"),
@@ -182,7 +220,7 @@ func TestVPCRegionInfoFromSpec(t *testing.T) {
 		Zones:   vpcZonesValue(zones),
 	}})
 
-	got = vpcRegionInfoFromSpec(vpcRegionSpec("us-east-1", "10.231.0.0/24", nil))
+	got = vpcRegionInfoFromSpec(vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, nil))
 	if !got.ZoneIDs.IsNull() || !got.Zones.IsNull() {
 		t.Errorf("got zone_ids %v and zones %v for zones Aeon chose, want both null", got.ZoneIDs, got.Zones)
 	}
@@ -201,6 +239,10 @@ func TestKeepRegionOrder(t *testing.T) {
 
 	t.Run("same regions keep the prior order with the read zones", func(t *testing.T) {
 		requireRegions(t, keepRegionOrder(read, reversed), []VPCRegionInfo{read[1], read[0]})
+	})
+	t.Run("other zone_ids give the regions as read", func(t *testing.T) {
+		prior := []VPCRegionInfo{plannedRegion("b", "10.1.0.0/24", zoneIDsValue("use1-az1")), reversed[1]}
+		requireRegions(t, keepRegionOrder(read, prior), read)
 	})
 	t.Run("another cidr gives the regions as read", func(t *testing.T) {
 		prior := []VPCRegionInfo{reversed[0], plannedRegion("a", "10.9.0.0/24", types.ListNull(types.StringType))}

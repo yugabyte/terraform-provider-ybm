@@ -29,6 +29,8 @@ var vpcZoneAttrTypes = map[string]attr.Type{
 }
 
 const (
+	vpcZoneIDsDescription = "AWS only. Availability zone IDs (for example use1-az1) in which to create the VPC's subnets, in this order. " +
+		"Each must be one of the region's YugabyteDB Aeon zones. When omitted, YugabyteDB Aeon chooses the zones."
 	vpcZoneIDsReadDescription = "AWS only. The availability zone IDs the VPC's subnets were created in, in the order they were given. " +
 		"Null when YugabyteDB Aeon chose the zones."
 	vpcZonesDescription = "AWS only. The availability zones chosen for this VPC, as the zone ID and the zone name in " +
@@ -84,9 +86,9 @@ func (r *resourceVPC) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 							Optional: true,
 						},
 						"zone_ids": schema.ListAttribute{
-							Description: vpcZoneIDsReadDescription,
+							Description: vpcZoneIDsDescription,
 							ElementType: types.StringType,
-							Computed:    true,
+							Optional:    true,
 						},
 						"zones": schema.ListNestedAttribute{
 							Description: vpcZonesDescription,
@@ -242,6 +244,15 @@ func (r resourceVPC) Create(ctx context.Context, req resource.CreateRequest, res
 			spec.SetRegion(region)
 			if cloud != "AZURE" {
 				spec.SetCidr(cidr)
+			}
+			if !info.ZoneIDs.IsNull() && !info.ZoneIDs.IsUnknown() {
+				var zoneIds []string
+				resp.Diagnostics.Append(info.ZoneIDs.ElementsAs(ctx, &zoneIds, false)...)
+				if resp.Diagnostics.HasError() {
+					return
+				}
+				// In the order given: the server keeps it.
+				spec.SetZoneIds(zoneIds)
 			}
 			vpcRegionSpec = append(vpcRegionSpec, spec)
 		}
@@ -478,9 +489,9 @@ func vpcZonesValue(zones []openapiclient.AvailabilityZoneMapping) types.List {
 }
 
 // keepRegionOrder returns the regions read from the API in the order of prior, the planned or
-// state value, when both have the same regions with the same cidr. Otherwise it returns them as
-// read. The values always come from what was read, so that the computed zones, unknown in a
-// plan, are known.
+// state value, when both have the same regions with the same cidr and zone_ids. Otherwise it
+// returns them as read. The values always come from what was read, so that the computed zones,
+// unknown in a plan, are known.
 func keepRegionOrder(read, prior []VPCRegionInfo) []VPCRegionInfo {
 	if len(read) == 0 && len(prior) == 0 {
 		return prior
@@ -495,7 +506,7 @@ func keepRegionOrder(read, prior []VPCRegionInfo) []VPCRegionInfo {
 	kept := make([]VPCRegionInfo, len(prior))
 	for i, p := range prior {
 		info, ok := byRegion[p.Region.ValueString()]
-		if !ok || !p.Region.Equal(info.Region) || !p.CIDR.Equal(info.CIDR) {
+		if !ok || !p.Region.Equal(info.Region) || !p.CIDR.Equal(info.CIDR) || !p.ZoneIDs.Equal(info.ZoneIDs) {
 			return read
 		}
 		delete(byRegion, p.Region.ValueString())

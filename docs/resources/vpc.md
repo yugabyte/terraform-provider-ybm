@@ -88,10 +88,10 @@ Optional:
 
 - `cidr` (String)
 - `region` (String)
+- `zone_ids` (List of String) AWS only. Availability zone IDs (for example use1-az1) in which to create the VPC's subnets, in this order. Each must be one of the region's YugabyteDB Aeon zones. When omitted, YugabyteDB Aeon chooses the zones.
 
 Read-Only:
 
-- `zone_ids` (List of String) AWS only. The availability zone IDs the VPC's subnets were created in, in the order they were given. Null when YugabyteDB Aeon chose the zones.
 - `zones` (Attributes List) AWS only. The availability zones chosen for this VPC, as the zone ID and the zone name in YugabyteDB Aeon's AWS account. Null when YugabyteDB Aeon chose the zones. (see [below for nested schema](#nestedatt--region_cidr_info--zones))
 
 <a id="nestedatt--region_cidr_info--zones"></a>
