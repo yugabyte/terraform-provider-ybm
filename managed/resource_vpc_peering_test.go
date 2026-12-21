@@ -117,6 +117,27 @@ func (f *fakePeeringAPI) write(w http.ResponseWriter, status int, v interface{})
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// setCIDRs changes the CIDRs of a peering outside Terraform.
+func (f *fakePeeringAPI) setCIDRs(id string, cidrs ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.peerings[id].Spec.CustomerVpc.SetCidrs(cidrs)
+	f.peerings[id].Spec.CustomerVpc.SetCidr(cidrs[0])
+}
+
+// writes returns the requests that change a peering.
+func (f *fakePeeringAPI) writes() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, r := range f.requests {
+		if !strings.HasPrefix(r, http.MethodGet) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // lastCreateBody returns the customer_vpc of the last create request.
 func (f *fakePeeringAPI) lastCreateBody(t *testing.T) map[string]interface{} {
 	t.Helper()
@@ -285,6 +306,112 @@ func TestVPCPeeringCreateWithCIDRs(t *testing.T) {
 
 	if diags := h.destroy(testPeeringResource, state); hasErrors(diags) {
 		t.Fatalf("destroy: %s", diagText(diags))
+	}
+}
+
+// New provider, a config that moves from cidr to cidrs with the same single CIDR: no change.
+func TestVPCPeeringMoveFromCIDRToCIDRs(t *testing.T) {
+	h, fake := newPeeringHarness(t)
+	state := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"}))
+	writes := len(fake.writes())
+
+	requireNoChange(t, h, h.read(testPeeringResource, state), awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
+	if len(fake.writes()) != writes {
+		t.Errorf("the plan changed the peering: %v", fake.writes())
+	}
+}
+
+// A state that an older provider wrote has no cidrs. Moving the config to cidrs = [cidr] without a
+// refresh keeps the peering and only records cidrs in the state.
+func TestVPCPeeringMoveToCIDRsFromOlderProviderState(t *testing.T) {
+	h, fake := newPeeringHarness(t)
+	state := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"}))
+	old := withoutCIDRs(t, state)
+	writes := len(fake.writes())
+	config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}})
+
+	p := h.plan(testPeeringResource, old, config)
+	if hasErrors(p.diags) || p.requiresReplace {
+		t.Fatalf("plan: replace %v, %s", p.requiresReplace, diagText(p.diags))
+	}
+	if cidr := applicationVPCInfo(t, p.planned)["cidr"]; !cidr.IsKnown() || stringOf(t, cidr) != "10.0.0.0/16" {
+		t.Errorf("cidr is planned as %v, want it to stay 10.0.0.0/16", cidr)
+	}
+
+	updated, diags := h.apply(testPeeringResource, old, config)
+	if hasErrors(diags) {
+		t.Fatalf("apply: %s", diagText(diags))
+	}
+	requireCIDRs(t, updated, "10.0.0.0/16", "10.0.0.0/16")
+	if len(fake.writes()) != writes {
+		t.Errorf("the update changed the peering: %v", fake.writes()[writes:])
+	}
+
+	// The config that the older provider used plans no change against its own state either.
+	requireNoChange(t, h, old, awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"}))
+}
+
+// withoutCIDRs returns the state with application_vpc_info.cidrs null, as an older provider wrote it.
+func withoutCIDRs(t *testing.T, state tftypes.Value) tftypes.Value {
+	t.Helper()
+	out, err := tftypes.Transform(state, func(p *tftypes.AttributePath, v tftypes.Value) (tftypes.Value, error) {
+		if p.Equal(tftypes.NewAttributePath().WithAttributeName("application_vpc_info").WithAttributeName("cidrs")) {
+			return tftypes.NewValue(v.Type(), nil), nil
+		}
+		return v, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// A config with cidr plans no change after CIDRs are added outside Terraform. cidr stays the first
+// CIDR, and cidrs shows all of them.
+func TestVPCPeeringCIDRsAddedOutsideTerraform(t *testing.T) {
+	h, fake := newPeeringHarness(t)
+	config := awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"})
+	state := createPeering(t, h, config)
+
+	fake.setCIDRs("peering-1", "10.0.0.0/16", "10.1.0.0/16")
+	refreshed := h.read(testPeeringResource, state)
+	requireCIDRs(t, refreshed, "10.0.0.0/16", "10.0.0.0/16", "10.1.0.0/16")
+	requireNoChange(t, h, refreshed, config)
+}
+
+// A change to cidrs replaces the peering, until the provider can edit its CIDRs.
+func TestVPCPeeringCIDRsChangeReplaces(t *testing.T) {
+	h, _ := newPeeringHarness(t)
+	state := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
+
+	for name, cidrs := range map[string][]string{
+		"added":     {"10.0.0.0/16", "10.1.0.0/16"},
+		"replaced":  {"10.2.0.0/16"},
+		"reordered": {"10.1.0.0/16", "10.0.0.0/16"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prior := state
+			if name == "reordered" {
+				prior = createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}}))
+			}
+			p := h.with(t).plan(testPeeringResource, prior, awsPeeringConfig(map[string]interface{}{"cidrs": cidrs}))
+			if hasErrors(p.diags) {
+				t.Fatalf("plan: %s", diagText(p.diags))
+			}
+			if !p.requiresReplace {
+				t.Errorf("the plan does not replace the peering")
+			}
+			if got := stringOf(t, applicationVPCInfo(t, p.planned)["cidr"]); got != cidrs[0] {
+				t.Errorf("cidr is planned as %q, want %q", got, cidrs[0])
+			}
+		})
+	}
+
+	// A change to the deprecated cidr still replaces the peering too.
+	p := h.plan(testPeeringResource, createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"})),
+		awsPeeringConfig(map[string]interface{}{"cidr": "10.2.0.0/16"}))
+	if hasErrors(p.diags) || !p.requiresReplace {
+		t.Errorf("a change to cidr: replace %v, %s", p.requiresReplace, diagText(p.diags))
 	}
 }
 
