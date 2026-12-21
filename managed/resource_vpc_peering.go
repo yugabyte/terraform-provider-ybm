@@ -9,6 +9,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -16,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
@@ -80,10 +83,27 @@ func (r *resourceVPCPeering) Schema(_ context.Context, _ resource.SchemaRequest,
 						PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 					},
 					"cidr": schema.StringAttribute{
-						Description:   "The CIDR of the VPC in which the application is deployed.",
-						Computed:      true,
-						Optional:      true,
-						PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIfConfigured()},
+						Description:        "The first CIDR of the VPC in which the application is deployed. Use cidrs instead. Upgrade the provider before you edit the CIDRs of a peering outside Terraform: with an older provider, removing the first CIDR outside Terraform makes the next plan replace the peering.",
+						DeprecationMessage: "Use cidrs instead. cidr is the first CIDR of cidrs.",
+						Computed:           true,
+						Optional:           true,
+						Validators: []validator.String{
+							stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("cidrs")),
+						},
+						PlanModifiers: []planmodifier.String{
+							stringplanmodifier.RequiresReplaceIfConfigured(),
+						},
+					},
+					"cidrs": schema.ListAttribute{
+						Description: "The CIDRs of the VPC in which the application is deployed. Required for AWS, unless cidr is set. A change replaces the VPC peering.",
+						ElementType: types.StringType,
+						Computed:    true,
+						Optional:    true,
+						Validators: []validator.List{
+							listvalidator.SizeAtLeast(1),
+							listvalidator.UniqueValues(),
+							listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
+						},
 					},
 				},
 			},
@@ -143,6 +163,10 @@ func (r resourceVPCPeering) Create(ctx context.Context, req resource.CreateReque
 	diags := req.Plan.Get(ctx, &plan)
 	resp.Diagnostics.Append(diags...)
 	resp.Diagnostics.Append(getVPCPeeringPlan(ctx, req.Plan, &plan)...)
+	// The CIDRs are sent as configured: the plan also has cidrs computed from cidr, and cidr from
+	// cidrs.
+	var config VPCPeering
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -189,16 +213,12 @@ func (r resourceVPCPeering) Create(ctx context.Context, req resource.CreateReque
 		}
 		applicationRegion := plan.ApplicationVPCInfo.Region.ValueString()
 		applicationVPCSpec.CloudInfo.SetRegion(applicationRegion)
-		if plan.ApplicationVPCInfo.CIDR.IsNull() {
-			resp.Diagnostics.AddError("No CIDR specified", "You must specify the CIDR of the application VPC for AWS.")
+		if !setApplicationVPCCIDRs(ctx, config.ApplicationVPCInfo, &applicationVPCSpec, &resp.Diagnostics) {
+			if !resp.Diagnostics.HasError() {
+				resp.Diagnostics.AddError("No Application VPC CIDR specified", "The application VPC CIDRs (cidrs) must be provided for AWS cloud.")
+			}
 			return
 		}
-		if plan.ApplicationVPCInfo.CIDR.IsNull() || plan.ApplicationVPCInfo.CIDR.ValueString() == "" {
-			resp.Diagnostics.AddError("No Application VPC CIDR specified", "The application VPC CIDR must be provided for AWS cloud.")
-			return
-		}
-		applicationVPCCIDR := plan.ApplicationVPCInfo.CIDR.ValueString()
-		applicationVPCSpec.SetCidr(applicationVPCCIDR)
 		if plan.ApplicationVPCInfo.AccountID.IsNull() {
 			resp.Diagnostics.AddError("No Application VPC Account ID specified", "The application VPC Account ID must be provided for AWS cloud.")
 			return
@@ -220,9 +240,9 @@ func (r resourceVPCPeering) Create(ctx context.Context, req resource.CreateReque
 		}
 		applicationVPCProject := plan.ApplicationVPCInfo.Project.ValueString()
 		applicationVPCSpec.SetCloudProviderProject(applicationVPCProject)
-		if !plan.ApplicationVPCInfo.CIDR.IsNull() && plan.ApplicationVPCInfo.CIDR.ValueString() != "" {
-			applicationVPCCIDR := plan.ApplicationVPCInfo.CIDR.ValueString()
-			applicationVPCSpec.SetCidr(applicationVPCCIDR)
+		setApplicationVPCCIDRs(ctx, config.ApplicationVPCInfo, &applicationVPCSpec, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
 		}
 
 	} else {
@@ -308,9 +328,60 @@ func resourceVPCPeeringRead(accountId string, projectId string, vpcPeeringId str
 	}
 
 	vpcPeering.ApplicationVPCInfo.VPCID = types.StringValue(vpcPeeringResp.Data.Spec.CustomerVpc.GetExternalVpcId())
-	vpcPeering.ApplicationVPCInfo.CIDR = types.StringValue(vpcPeeringResp.Data.Spec.CustomerVpc.GetCidr())
+	cidr := vpcPeeringResp.Data.Spec.CustomerVpc.GetCidr()
+	vpcPeering.ApplicationVPCInfo.CIDR = types.StringValue(cidr)
+	cidrs := vpcPeeringResp.Data.Spec.CustomerVpc.GetCidrs()
+	if len(cidrs) == 0 && cidr != "" {
+		// An apiserver older than the cidrs field returns only cidr.
+		cidrs = []string{cidr}
+	}
+	if len(cidrs) == 0 {
+		vpcPeering.ApplicationVPCInfo.CIDRs = types.ListNull(types.StringType)
+	} else {
+		vpcPeering.ApplicationVPCInfo.CIDRs = stringList(cidrs)
+	}
 
 	return vpcPeering, true, ""
+}
+
+// stringList returns a known list of the strings.
+func stringList(values []string) types.List {
+	elems := make([]attr.Value, 0, len(values))
+	for _, v := range values {
+		elems = append(elems, types.StringValue(v))
+	}
+	return types.ListValueMust(types.StringType, elems)
+}
+
+// setApplicationVPCCIDRs sets the CIDRs of the configuration on the spec: cidrs if it is
+// configured, else the deprecated cidr. It returns false when the configuration has neither.
+func setApplicationVPCCIDRs(ctx context.Context, info ApplicationVPCInfo, spec *openapiclient.CustomerVpcSpec, diags *diag.Diagnostics) bool {
+	if !info.CIDRs.IsNull() && !info.CIDRs.IsUnknown() {
+		var cidrs []string
+		diags.Append(info.CIDRs.ElementsAs(ctx, &cidrs, false)...)
+		if diags.HasError() {
+			return false
+		}
+		spec.SetCidrs(cidrs)
+		return true
+	}
+	if !info.CIDR.IsNull() && !info.CIDR.IsUnknown() && info.CIDR.ValueString() != "" {
+		spec.SetCidr(info.CIDR.ValueString())
+		return true
+	}
+	return false
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Read vpc peering

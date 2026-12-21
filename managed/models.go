@@ -304,6 +304,7 @@ type ApplicationVPCInfo struct {
 	Region    types.String `tfsdk:"region"`
 	VPCID     types.String `tfsdk:"vpc_id"`
 	CIDR      types.String `tfsdk:"cidr"`
+	CIDRs     types.List   `tfsdk:"cidrs"`
 }
 
 type User struct {

@@ -22,7 +22,7 @@ resource "ybm_vpc_peering" "example_vpc_peering" {
     account_id = "example_account_id"
     region     = "us-west1"
     vpc_id     = "application_vpc_id"
-    cidr       = "example_cidr"
+    cidrs      = ["example_cidr_1", "example_cidr_2"]
   }
 }
 
@@ -65,6 +65,7 @@ Required:
 Optional:
 
 - `account_id` (String) The account ID for AWS.
-- `cidr` (String) The CIDR of the VPC in which the application is deployed.
+- `cidr` (String, Deprecated) The first CIDR of the VPC in which the application is deployed. Use cidrs instead. Upgrade the provider before you edit the CIDRs of a peering outside Terraform: with an older provider, removing the first CIDR outside Terraform makes the next plan replace the peering.
+- `cidrs` (List of String) The CIDRs of the VPC in which the application is deployed. Required for AWS, unless cidr is set. A change replaces the VPC peering.
 - `project` (String) The project ID for GCP.
 - `region` (String) The region where the application is deployed.
