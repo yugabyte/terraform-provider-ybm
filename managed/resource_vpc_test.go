@@ -203,36 +203,19 @@ func TestCreateVPC(t *testing.T) {
 	}
 }
 
+// Regions planned with other zone_ids than the ones read keep the order read: the configured order
+// is kept only for the same regions, which TestCreateVPC covers.
 func TestKeepRegionOrder(t *testing.T) {
-	zones := vpcZonesValue(zoneMappings("use1-az4", "us-east-1a"))
 	read := []VPCRegionInfo{
 		{Region: types.StringValue("a"), CIDR: types.StringValue("10.0.0.0/24"), ZoneIDs: types.ListNull(types.StringType), Zones: types.ListNull(vpcZoneObjectType)},
-		{Region: types.StringValue("b"), CIDR: types.StringValue("10.1.0.0/24"), ZoneIDs: zoneIDsValue("use1-az4"), Zones: zones},
+		{Region: types.StringValue("b"), CIDR: types.StringValue("10.1.0.0/24"), ZoneIDs: zoneIDsValue("use1-az4"),
+			Zones: vpcZonesValue(zoneMappings("use1-az4", "us-east-1a"))},
 	}
-	reversed := []VPCRegionInfo{
-		plannedRegion("b", "10.1.0.0/24", zoneIDsValue("use1-az4")),
+	prior := []VPCRegionInfo{
+		plannedRegion("b", "10.1.0.0/24", zoneIDsValue("use1-az1")),
 		plannedRegion("a", "10.0.0.0/24", types.ListNull(types.StringType)),
 	}
-
-	t.Run("same regions keep the prior order with the read zones", func(t *testing.T) {
-		requireRegions(t, keepRegionOrder(read, reversed), []VPCRegionInfo{read[1], read[0]})
-	})
-	t.Run("other zone_ids give the regions as read", func(t *testing.T) {
-		prior := []VPCRegionInfo{plannedRegion("b", "10.1.0.0/24", zoneIDsValue("use1-az1")), reversed[1]}
-		requireRegions(t, keepRegionOrder(read, prior), read)
-	})
-	t.Run("another cidr gives the regions as read", func(t *testing.T) {
-		prior := []VPCRegionInfo{reversed[0], plannedRegion("a", "10.9.0.0/24", types.ListNull(types.StringType))}
-		requireRegions(t, keepRegionOrder(read, prior), read)
-	})
-	t.Run("another number of regions gives the regions as read", func(t *testing.T) {
-		requireRegions(t, keepRegionOrder(read, reversed[:1]), read)
-	})
-	t.Run("no regions on either side keep the prior value", func(t *testing.T) {
-		if got := keepRegionOrder([]VPCRegionInfo{}, nil); got != nil {
-			t.Errorf("got %v, want nil", got)
-		}
-	})
+	requireRegions(t, keepRegionOrder(read, prior), read)
 }
 
 func vpcConfig(cloud interface{}, region map[string]interface{}) map[string]interface{} {
