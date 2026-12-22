@@ -29,22 +29,8 @@ func (r *dataVPCZoneIDsType) Schema(_ context.Context, _ datasource.SchemaReques
 				Description: "The AWS region, for example us-east-1.",
 				Required:    true,
 			},
-			"zones": schema.ListNestedAttribute{
-				Description: "The availability zones that can be chosen, in YugabyteDB Aeon's order, as the zone ID and the zone name in YugabyteDB Aeon's AWS account.",
-				Computed:    true,
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"zone_id": schema.StringAttribute{
-							Description: vpcZoneIDDescription,
-							Computed:    true,
-						},
-						"zone_name": schema.StringAttribute{
-							Description: vpcZoneNameDescription,
-							Computed:    true,
-						},
-					},
-				},
-			},
+			"zones": vpcZonesDataSourceAttribute("The availability zones that can be chosen, in YugabyteDB Aeon's order, " +
+				"as the zone ID and the zone name in YugabyteDB Aeon's AWS account."),
 			"max_zones": schema.Int64Attribute{
 				Description: "The most availability zone IDs that can be chosen for one VPC in this region.",
 				Computed:    true,

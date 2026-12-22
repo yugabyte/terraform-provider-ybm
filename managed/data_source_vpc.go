@@ -66,23 +66,29 @@ func (r *dataVPCType) Schema(_ context.Context, _ datasource.SchemaRequest, resp
 							ElementType: types.StringType,
 							Computed:    true,
 						},
-						"zones": schema.ListNestedAttribute{
-							Description: vpcZonesDescription,
-							Computed:    true,
-							NestedObject: schema.NestedAttributeObject{
-								Attributes: map[string]schema.Attribute{
-									"zone_id": schema.StringAttribute{
-										Description: vpcZoneIDDescription,
-										Computed:    true,
-									},
-									"zone_name": schema.StringAttribute{
-										Description: vpcZoneNameDescription,
-										Computed:    true,
-									},
-								},
-							},
-						},
+						"zones": vpcZonesDataSourceAttribute(vpcZonesDescription),
 					},
+				},
+			},
+		},
+	}
+}
+
+// vpcZonesDataSourceAttribute is the schema of a list of availability zones, as zone_id and
+// zone_name, in the VPC data sources.
+func vpcZonesDataSourceAttribute(description string) schema.ListNestedAttribute {
+	return schema.ListNestedAttribute{
+		Description: description,
+		Computed:    true,
+		NestedObject: schema.NestedAttributeObject{
+			Attributes: map[string]schema.Attribute{
+				"zone_id": schema.StringAttribute{
+					Description: vpcZoneIDDescription,
+					Computed:    true,
+				},
+				"zone_name": schema.StringAttribute{
+					Description: vpcZoneNameDescription,
+					Computed:    true,
 				},
 			},
 		},
