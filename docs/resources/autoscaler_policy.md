@@ -2,7 +2,8 @@
 page_title: "ybm_autoscaler_policy Resource - YugabyteDB Aeon"
 description: |-
   The resource to manage an autoscaler policy for a YugabyteDB Aeon cluster region.
-  Each resource corresponds to one policy for a specific cluster, region, and cluster type (PRIMARY or READ_REPLICA).
+  Each resource corresponds to the policy of one region of a cluster. Only PRIMARY policies are supported; read replicas cannot have one.
+  Autoscaling is supported for paid, single-region synchronous clusters with ZONE or NODE fault tolerance, and the region's current node count must be within [min, max].
   Requires the AUTOSCALING feature flag (YBM_FF_AUTOSCALING=true).
   When status is ACTIVE, set ignore_num_nodes_changes = true on the matching ybm_cluster cluster_region_info entry to prevent Terraform drift from autoscaler-driven node count changes.
 ---
@@ -10,11 +11,10 @@ description: |-
 # ybm_autoscaler_policy (Resource)
 
 The resource to manage an autoscaler policy for a YugabyteDB Aeon cluster region.
-Each resource corresponds to one policy for a specific cluster, region, and cluster type (PRIMARY or READ_REPLICA).
+Each resource corresponds to the policy of one region of a cluster. Only PRIMARY policies are supported; read replicas cannot have one.
+Autoscaling is supported for paid, single-region synchronous clusters with ZONE or NODE fault tolerance, and the region's current node count must be within [min, max].
 Requires the AUTOSCALING feature flag (YBM_FF_AUTOSCALING=true).
 When status is ACTIVE, set ignore_num_nodes_changes = true on the matching ybm_cluster cluster_region_info entry to prevent Terraform drift from autoscaler-driven node count changes.
-
-Each resource manages one autoscaler policy for a specific cluster region and cluster type (`PRIMARY` or `READ_REPLICA`). Create a separate resource for each region (and read replica) that should have its own policy.
 
 !> **Warning:** When `status = "ACTIVE"`, set `ignore_num_nodes_changes = true` on the matching `ybm_cluster` `cluster_region_info` region. This prevents autoscaler-driven `num_nodes` changes from being treated as Terraform drift. Explicit `num_nodes` changes made in the Terraform configuration are still applied. See the [ybm_cluster](cluster.md) `ignore_num_nodes_changes` attribute and the autoscaler-drift-handling example.
 
@@ -29,8 +29,9 @@ Use two applies:
 
 ```terraform
 # Autoscaler policy for a primary cluster region.
-# Create a separate ybm_autoscaler_policy for each region or READ_REPLICA
-# that requires its own autoscaling policy.
+# Only PRIMARY policies are supported. Min, max and each rule's delta must be
+# multiples of the replication factor for ZONE fault tolerance, SCALE_OUT rules
+# use clause OR and SCALE_IN rules use clause AND.
 #
 # Set status = "ACTIVE" to enable autoscaling, or "INACTIVE" to disable it.
 #
@@ -99,15 +100,15 @@ resource "ybm_autoscaler_policy" "example_autoscaler_policy" {
 ### Required
 
 - `cluster_id` (String) The ID of the cluster this autoscaler policy belongs to.
-- `max` (Number) Maximum number of scalable resources.
-- `min` (Number) Minimum number of scalable resources.
+- `max` (Number) Maximum number of nodes. Must not exceed the account's node limit. With ZONE fault tolerance, it must be a multiple of the replication factor. For every rule, max must be at least min + delta and the region's current node count + delta.
+- `min` (Number) Minimum number of nodes. Must be less than max and at least the replication factor. With ZONE fault tolerance, it must be a multiple of the replication factor.
 - `policy_rules` (Attributes List) Direction-specific scaling rules for the region policy. (see [below for nested schema](#nestedatt--policy_rules))
 - `post_maintenance_cooldown_period_minutes` (Number) Cooldown period in minutes after maintenance completes.
 - `region` (String) Cloud region code this autoscaler policy applies to (for example, us-west1).
-- `scalable_resource` (String) Resource type that can be scaled: NODE or CPU.
+- `scalable_resource` (String) Resource type that can be scaled. Only NODE is supported.
 - `scale_in_cooldown_period_minutes` (Number) Cooldown period in minutes after a scale-in event.
 - `scale_out_cooldown_period_minutes` (Number) Cooldown period in minutes after a scale-out event.
-- `type` (String) Cluster type: PRIMARY or READ_REPLICA.
+- `type` (String) Cluster type. Only PRIMARY is supported.
 
 ### Optional
 
@@ -126,13 +127,9 @@ resource "ybm_autoscaler_policy" "example_autoscaler_policy" {
 
 Required:
 
-- `clause` (String) Logical operator for combining scaling rules: AND or OR.
+- `clause` (String) Logical operator for combining scaling rules: OR for SCALE_OUT, AND for SCALE_IN.
 - `rules` (Attributes List) Rules that must be satisfied to trigger scaling. (see [below for nested schema](#nestedatt--policy_rules--rules))
 - `scaling_type` (String) Direction of scaling: SCALE_IN or SCALE_OUT.
-
-Read-Only:
-
-- `metadata` (Attributes) Metadata for the direction-specific scaling policy. (see [below for nested schema](#nestedatt--policy_rules--metadata))
 
 <a id="nestedatt--policy_rules--rules"></a>
 ### Nested Schema for `policy_rules.rules`
@@ -140,43 +137,18 @@ Read-Only:
 Required:
 
 - `condition` (String) Comparison operator for the metric threshold: GT or LT.
-- `evaluation_window` (String) Duration over which the metric is evaluated (for example, 5m).
+- `evaluation_window` (String) Duration in minutes over which the metric is evaluated, for example 5m. Must not exceed the maximum evaluation window allowed by YugabyteDB Aeon.
 - `name` (String) Name of the scaling rule.
 - `resource` (String) Metric resource to evaluate: CPU or SQL_CONNECTION.
 - `scaling_action` (Attributes) Scaling action to apply when this rule is satisfied. (see [below for nested schema](#nestedatt--policy_rules--rules--scaling_action))
-- `value` (Number) Threshold value for the metric.
-
-Read-Only:
-
-- `metadata` (Attributes) Metadata for the scaling rule. (see [below for nested schema](#nestedatt--policy_rules--rules--metadata))
+- `value` (Number) Threshold value for the metric. Must be at least 1.
 
 <a id="nestedatt--policy_rules--rules--scaling_action"></a>
 ### Nested Schema for `policy_rules.rules.scaling_action`
 
 Required:
 
-- `delta` (Number) Number of nodes to scale in or out.
-
-
-<a id="nestedatt--policy_rules--rules--metadata"></a>
-### Nested Schema for `policy_rules.rules.metadata`
-
-Read-Only:
-
-- `created_at` (String) Timestamp when the entity was created (UTC).
-- `id` (String) Entity ID.
-- `updated_at` (String) Timestamp when the entity was last updated (UTC).
-
-
-
-<a id="nestedatt--policy_rules--metadata"></a>
-### Nested Schema for `policy_rules.metadata`
-
-Read-Only:
-
-- `created_at` (String) Timestamp when the entity was created (UTC).
-- `id` (String) Entity ID.
-- `updated_at` (String) Timestamp when the entity was last updated (UTC).
+- `delta` (Number) Number of nodes to scale in or out. Must be at least 1 and less than max. With ZONE fault tolerance, it must be a multiple of the replication factor.
 
 ## Import
 
@@ -184,7 +156,7 @@ Import is supported using the following syntax:
 
 ```shell
 # Autoscaler policy can be imported using cluster_id,region,type.
-# type must be PRIMARY or READ_REPLICA.
+# type must be PRIMARY.
 
 # Example:
 terraform import ybm_autoscaler_policy.my_autoscaler_policy cluster_id,us-west1,PRIMARY

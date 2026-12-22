@@ -6,6 +6,7 @@ package managed
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -271,5 +273,60 @@ func TestClusterReadIgnoreNumNodesChanges(t *testing.T) {
 		if _, got := read(state); !got.Equal(want) {
 			t.Fatalf("after refresh ignore_num_nodes_changes = %v, want %v", got, want)
 		}
+	}
+}
+
+// The autoscaler service recreates every scaling policy and rule on update, so their IDs and
+// timestamps change on each apply. The resource keeps only user-configurable attributes under
+// policy_rules, so a plan shows just what the user changed, and an API response, which still carries
+// that metadata, maps into state.
+func TestAutoscalerPolicyRulesHaveNoComputedAttributes(t *testing.T) {
+	ctx := context.Background()
+	schemaResp := &resource.SchemaResponse{}
+	(&resourceAutoscalerPolicy{}).Schema(ctx, resource.SchemaRequest{}, schemaResp)
+	sch := schemaResp.Schema
+
+	var walk func(prefix string, attrs map[string]schema.Attribute)
+	walk = func(prefix string, attrs map[string]schema.Attribute) {
+		for name, attr := range attrs {
+			if attr.IsComputed() {
+				t.Errorf("%s%s is computed", prefix, name)
+			}
+			switch a := attr.(type) {
+			case schema.ListNestedAttribute:
+				walk(prefix+name+".", a.NestedObject.Attributes)
+			case schema.SingleNestedAttribute:
+				walk(prefix+name+".", a.Attributes)
+			}
+		}
+	}
+	walk("policy_rules.", sch.Attributes["policy_rules"].(schema.ListNestedAttribute).NestedObject.Attributes)
+
+	meta := `"metadata":{"id":"%s","created_at":"2026-10-01T11:11:57Z","updated_at":"2026-10-01T11:11:57Z"}`
+	body := `{"data":{"cluster_id":"c1","region":"us-west1","type":"PRIMARY","status":"ACTIVE",
+		"scalable_resource":"NODE","min":3,"max":12,"scale_in_cooldown_period_minutes":10,
+		"scale_out_cooldown_period_minutes":5,"post_maintenance_cooldown_period_minutes":15,
+		"policy_rules":[{"scaling_type":"SCALE_OUT","clause":"OR","rules":[{"name":"cpu-high",
+		"resource":"CPU","condition":"GT","value":80,"evaluation_window":"5m",
+		"scaling_action":{"delta":3},` + fmt.Sprintf(meta, "r1") + `}],` + fmt.Sprintf(meta, "d1") + `}],` +
+		fmt.Sprintf(meta, "p1") + `}}`
+	var response openapiclient.AutoscalerPolicyResponse
+	if err := json.Unmarshal([]byte(body), &response); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := mapAutoscalerPolicyFromResponse("a1", "pr1",
+		autoscalerPolicyPathParams{ClusterID: "c1", Region: "us-west1", ClusterType: "PRIMARY"}, response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := tfsdk.State{Schema: sch, Raw: tftypes.NewValue(sch.Type().TerraformType(ctx), nil)}
+	if diags := state.Set(ctx, &policy); diags.HasError() {
+		t.Fatalf("set state: %v", diags)
+	}
+	var policyID, ruleName types.String
+	state.GetAttribute(ctx, path.Root("policy_id"), &policyID)
+	state.GetAttribute(ctx, path.Root("policy_rules").AtListIndex(0).AtName("rules").AtListIndex(0).AtName("name"), &ruleName)
+	if policyID.ValueString() != "p1" || ruleName.ValueString() != "cpu-high" {
+		t.Errorf("got policy_id %q, rule name %q", policyID.ValueString(), ruleName.ValueString())
 	}
 }
