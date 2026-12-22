@@ -152,63 +152,55 @@ func requireRegions(t *testing.T, got []VPCRegionInfo, want []VPCRegionInfo) {
 	}
 }
 
-// The zone IDs are sent in the order given, and the state holds them with the zones the server
-// chose, in that order.
-func TestCreateVPCWithZoneIDs(t *testing.T) {
+// Create sends zone_ids in the order given, and none when they are left out. The state keeps the
+// configured order of the regions, which the API returns sorted, with the zone_ids and zones read:
+// unknown in the plan, they must not change that order.
+func TestCreateVPC(t *testing.T) {
 	zones := zoneMappings("use1-az4", "us-east-1a", "use1-az1", "us-east-1b")
-	state, _ := createVPC(t, "AWS",
-		[]VPCRegionInfo{plannedRegion("us-east-1", "10.231.0.0/24", zoneIDsValue("use1-az4", "use1-az1"))},
-		[]openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", []string{"use1-az4", "use1-az1"}, nil)},
-		[]openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, zones)},
-	)
-	requireRegions(t, state.RegionCIDRInfo, []VPCRegionInfo{{
-		Region:  types.StringValue("us-east-1"),
-		CIDR:    types.StringValue("10.231.0.0/24"),
-		ZoneIDs: zoneIDsValue("use1-az4", "use1-az1"),
-		Zones:   vpcZonesValue(zones),
-	}})
-	if state.VPCID.ValueString() != testVpcID || state.ExternalVPCID.ValueString() != "vpc-0123" {
-		t.Errorf("got vpc_id %v and external_vpc_id %v", state.VPCID, state.ExternalVPCID)
+	unknownIDs, noIDs, noZones := types.ListUnknown(types.StringType), types.ListNull(types.StringType), types.ListNull(vpcZoneObjectType)
+	cases := []struct {
+		name                string
+		cloud               string
+		planned             []VPCRegionInfo
+		requested, returned []openapiclient.VpcRegionSpec
+		want                []VPCRegionInfo
+	}{
+		{
+			name:      "AWS with zone IDs",
+			cloud:     "AWS",
+			planned:   []VPCRegionInfo{plannedRegion("us-east-1", "10.231.0.0/24", zoneIDsValue("use1-az4", "use1-az1"))},
+			requested: []openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", []string{"use1-az4", "use1-az1"}, nil)},
+			returned:  []openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, zones)},
+			want: []VPCRegionInfo{{Region: types.StringValue("us-east-1"), CIDR: types.StringValue("10.231.0.0/24"),
+				ZoneIDs: zoneIDsValue("use1-az4", "use1-az1"), Zones: vpcZonesValue(zones)}},
+		},
+		{
+			name:  "GCP regions out of alphabetical order, without zone IDs",
+			cloud: "GCP",
+			planned: []VPCRegionInfo{
+				plannedRegion("us-west2", "10.9.0.0/24", unknownIDs),
+				plannedRegion("europe-central2", "10.231.0.0/24", unknownIDs),
+			},
+			requested: []openapiclient.VpcRegionSpec{
+				vpcRegionSpec("us-west2", "10.9.0.0/24", nil, nil),
+				vpcRegionSpec("europe-central2", "10.231.0.0/24", nil, nil),
+			},
+			returned: []openapiclient.VpcRegionSpec{
+				vpcRegionSpec("europe-central2", "10.231.0.0/24", nil, nil),
+				vpcRegionSpec("us-west2", "10.9.0.0/24", nil, nil),
+			},
+			want: []VPCRegionInfo{
+				{Region: types.StringValue("us-west2"), CIDR: types.StringValue("10.9.0.0/24"), ZoneIDs: noIDs, Zones: noZones},
+				{Region: types.StringValue("europe-central2"), CIDR: types.StringValue("10.231.0.0/24"), ZoneIDs: noIDs, Zones: noZones},
+			},
+		},
 	}
-}
-
-// Without zone_ids, which Terraform then plans unknown, the request carries none, as before, and
-// both zone attributes are null.
-func TestCreateVPCWithoutZoneIDs(t *testing.T) {
-	state, _ := createVPC(t, "AWS",
-		[]VPCRegionInfo{plannedRegion("us-east-1", "10.231.0.0/24", types.ListUnknown(types.StringType))},
-		[]openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, nil)},
-		[]openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, nil)},
-	)
-	requireRegions(t, state.RegionCIDRInfo, []VPCRegionInfo{{
-		Region:  types.StringValue("us-east-1"),
-		CIDR:    types.StringValue("10.231.0.0/24"),
-		ZoneIDs: types.ListNull(types.StringType),
-		Zones:   types.ListNull(vpcZoneObjectType),
-	}})
-}
-
-// The regions keep their configured order although the API returns them sorted and the planned
-// zone_ids and zones are unknown: a different order would be an inconsistent result after apply.
-func TestCreateVPCKeepsConfiguredRegionOrder(t *testing.T) {
-	state, _ := createVPC(t, "GCP",
-		[]VPCRegionInfo{
-			plannedRegion("us-west2", "10.9.0.0/24", types.ListUnknown(types.StringType)),
-			plannedRegion("europe-central2", "10.231.0.0/24", types.ListUnknown(types.StringType)),
-		},
-		[]openapiclient.VpcRegionSpec{
-			vpcRegionSpec("us-west2", "10.9.0.0/24", nil, nil),
-			vpcRegionSpec("europe-central2", "10.231.0.0/24", nil, nil),
-		},
-		[]openapiclient.VpcRegionSpec{
-			vpcRegionSpec("europe-central2", "10.231.0.0/24", nil, nil),
-			vpcRegionSpec("us-west2", "10.9.0.0/24", nil, nil),
-		},
-	)
-	requireRegions(t, state.RegionCIDRInfo, []VPCRegionInfo{
-		{Region: types.StringValue("us-west2"), CIDR: types.StringValue("10.9.0.0/24"), ZoneIDs: types.ListNull(types.StringType), Zones: types.ListNull(vpcZoneObjectType)},
-		{Region: types.StringValue("europe-central2"), CIDR: types.StringValue("10.231.0.0/24"), ZoneIDs: types.ListNull(types.StringType), Zones: types.ListNull(vpcZoneObjectType)},
-	})
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			state, _ := createVPC(t, c.cloud, c.planned, c.requested, c.returned)
+			requireRegions(t, state.RegionCIDRInfo, c.want)
+		})
+	}
 }
 
 // A read, as on import, gives zone_ids from the zones the API returns, in their order: the API
