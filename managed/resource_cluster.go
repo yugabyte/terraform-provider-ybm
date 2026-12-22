@@ -1100,6 +1100,34 @@ func editBackupScheduleV2(ctx context.Context, backupScheduleStruct BackupSchedu
 	return nil
 }
 
+// currentNodeInfoByRegion returns the current cores and memory of each region of a cluster. A
+// region without its own node info gets the cluster's node info.
+func currentNodeInfoByRegion(spec openapiclient.ClusterSpec) map[string]openapiclient.OptionalClusterNodeInfo {
+	result := make(map[string]openapiclient.OptionalClusterNodeInfo)
+	clusterNodeInfo, hasClusterNodeInfo := spec.ClusterInfo.GetNodeInfoOk()
+	for _, regionInfo := range spec.ClusterRegionInfo {
+		region := regionInfo.PlacementInfo.CloudInfo.GetRegion()
+		if nodeInfo, ok := regionInfo.GetNodeInfoOk(); ok && nodeInfo != nil && nodeInfo.MemoryMb > 0 {
+			result[region] = *nodeInfo
+		} else if hasClusterNodeInfo && clusterNodeInfo != nil && clusterNodeInfo.MemoryMb > 0 {
+			result[region] = openapiclient.OptionalClusterNodeInfo{
+				NumCores: clusterNodeInfo.NumCores,
+				MemoryMb: clusterNodeInfo.MemoryMb,
+			}
+		}
+	}
+	return result
+}
+
+// planRegionCodes returns the region codes of the planned cluster regions.
+func planRegionCodes(regions []RegionInfo) []string {
+	codes := make([]string, 0, len(regions))
+	for _, region := range regions {
+		codes = append(codes, region.Region.ValueString())
+	}
+	return codes
+}
+
 func createClusterSpec(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, projectId string, plan Cluster, state Cluster, clusterExists bool) (clusterSpec *openapiclient.ClusterSpec, clusterSpecOK bool, errorMessage string) {
 	var diskSizeGb int32
 	var diskSizeOK bool
@@ -1128,12 +1156,15 @@ func createClusterSpec(ctx context.Context, apiClient *openapiclient.APIClient, 
 	pseInfoMap := make(map[string]openapiclient.PrivateServiceEndpointRegionSpec)
 	actualNumNodesMap := make(map[string]int32)
 	stateRegionsByCode := regionInfoByRegion(state.ClusterRegionInfo)
+	// Current cores and memory of each region of an existing cluster.
+	currentNodeInfoMap := make(map[string]openapiclient.OptionalClusterNodeInfo)
 	if clusterExists {
 		clusterResp, response, err := apiClient.ClusterApi.GetCluster(context.Background(), accountId, projectId, state.ClusterID.ValueString()).Execute()
 		if err != nil {
 			errMsg := getErrorMessage(response, err)
 			return nil, false, errMsg
 		}
+		currentNodeInfoMap = currentNodeInfoByRegion(clusterResp.Data.Spec)
 		for _, regionInfo := range clusterResp.Data.Spec.ClusterRegionInfo {
 			region := regionInfo.PlacementInfo.CloudInfo.GetRegion()
 			actualNumNodesMap[region] = regionInfo.PlacementInfo.GetNumNodes()
@@ -1181,9 +1212,25 @@ func createClusterSpec(ctx context.Context, apiClient *openapiclient.APIClient, 
 			numCores = int32(regionInfo.NumCores.ValueInt64())
 		}
 
-		memoryMb, memoryOK, message = getMemoryFromInstanceType(ctx, apiClient, accountId, cloud, tier, region, numCores)
+		memoryOK = false
+		if clusterExists {
+			// An edit must stay within the cluster's current instance type family, so the memory
+			// comes from the cluster itself and not from the account's sizes for new clusters,
+			// which can be another family (for example after a regional instance type override).
+			if current, ok := currentNodeInfoMap[region]; ok && current.NumCores == numCores {
+				memoryMb, memoryOK = current.MemoryMb, true
+			} else {
+				memoryMb, memoryOK, message = getMemoryForClusterEdit(ctx, apiClient, accountId, projectId, state.ClusterID.ValueString(), planRegionCodes(plan.ClusterRegionInfo), numCores)
+				if !memoryOK {
+					tflog.Debug(ctx, fmt.Sprintf("No edit node size with %v cores for cluster %v (%v), using the account's node sizes for region %v", numCores, state.ClusterID.ValueString(), message, region))
+				}
+			}
+		}
 		if !memoryOK {
-			return nil, false, message
+			memoryMb, memoryOK, message = getMemoryFromInstanceType(ctx, apiClient, accountId, cloud, tier, region, numCores)
+			if !memoryOK {
+				return nil, false, message
+			}
 		}
 
 		if !regionInfo.DiskSizeGb.IsUnknown() && !regionInfo.DiskSizeGb.IsNull() {
