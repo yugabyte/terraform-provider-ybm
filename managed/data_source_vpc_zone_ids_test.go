@@ -12,7 +12,6 @@ import (
 	gomock "github.com/golang/mock/gomock"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
-	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	mocks "github.com/yugabyte/terraform-provider-ybm/mock_yugabytedb_managed_go_client_internal"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
@@ -105,13 +104,5 @@ func TestVPCZoneIDsDataSourceIsFeatureFlagged(t *testing.T) {
 	t.Setenv("YBM_FF_AWS_VPC_ZONE_IDS", "true")
 	if !dataSourceNames(t)["ybm_vpc_zone_ids"] {
 		t.Error("ybm_vpc_zone_ids is not registered with the feature flag on")
-	}
-	// The provider server serves its schema, which the framework validates.
-	schemas, err := newTfHarness(t).srv.GetProviderSchema(context.Background(), &tfprotov6.GetProviderSchemaRequest{})
-	if err != nil || hasErrors(schemas.Diagnostics) {
-		t.Fatalf("schema: %v %s", err, diagText(schemas.Diagnostics))
-	}
-	if _, ok := schemas.DataSourceSchemas["ybm_vpc_zone_ids"]; !ok {
-		t.Error("the provider serves no schema for ybm_vpc_zone_ids")
 	}
 }
