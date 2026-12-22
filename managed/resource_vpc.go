@@ -106,8 +106,6 @@ func (r *resourceVPC) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 							Computed:      true,
 							PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 							Validators: []validator.List{
-								listvalidator.SizeAtLeast(1),
-								listvalidator.UniqueValues(),
 								listvalidator.ValueStringsAre(stringvalidator.RegexMatches(awsZoneIDPattern,
 									"must be an availability zone ID such as use1-az1, not a zone name such as us-east-1a; "+
 										"see the ybm_vpc_zone_ids data source")),
