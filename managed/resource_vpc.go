@@ -567,7 +567,7 @@ func keepRegionOrder(read, prior []VPCRegionInfo) []VPCRegionInfo {
 	kept := make([]VPCRegionInfo, len(prior))
 	for i, p := range prior {
 		info, ok := byRegion[p.Region.ValueString()]
-		if !ok || !p.Region.Equal(info.Region) || !p.CIDR.Equal(info.CIDR) || (!p.ZoneIDs.IsUnknown() && !p.ZoneIDs.Equal(info.ZoneIDs)) {
+		if !ok || !p.CIDR.Equal(info.CIDR) || (!p.ZoneIDs.IsUnknown() && !p.ZoneIDs.Equal(info.ZoneIDs)) {
 			return read
 		}
 		delete(byRegion, p.Region.ValueString())
