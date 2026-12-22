@@ -172,10 +172,11 @@ func TestCreateVPCWithZoneIDs(t *testing.T) {
 	}
 }
 
-// Without zone_ids the request carries none, as before, and both zone attributes are null.
+// Without zone_ids, which Terraform then plans unknown, the request carries none, as before, and
+// both zone attributes are null.
 func TestCreateVPCWithoutZoneIDs(t *testing.T) {
 	state, _ := createVPC(t, "AWS",
-		[]VPCRegionInfo{plannedRegion("us-east-1", "10.231.0.0/24", types.ListNull(types.StringType))},
+		[]VPCRegionInfo{plannedRegion("us-east-1", "10.231.0.0/24", types.ListUnknown(types.StringType))},
 		[]openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, nil)},
 		[]openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, nil)},
 	)
@@ -188,12 +189,12 @@ func TestCreateVPCWithoutZoneIDs(t *testing.T) {
 }
 
 // The regions keep their configured order although the API returns them sorted and the planned
-// zones are unknown: a different order would be an inconsistent result after apply.
+// zone_ids and zones are unknown: a different order would be an inconsistent result after apply.
 func TestCreateVPCKeepsConfiguredRegionOrder(t *testing.T) {
 	state, _ := createVPC(t, "GCP",
 		[]VPCRegionInfo{
-			plannedRegion("us-west2", "10.9.0.0/24", types.ListNull(types.StringType)),
-			plannedRegion("europe-central2", "10.231.0.0/24", types.ListNull(types.StringType)),
+			plannedRegion("us-west2", "10.9.0.0/24", types.ListUnknown(types.StringType)),
+			plannedRegion("europe-central2", "10.231.0.0/24", types.ListUnknown(types.StringType)),
 		},
 		[]openapiclient.VpcRegionSpec{
 			vpcRegionSpec("us-west2", "10.9.0.0/24", nil, nil),

@@ -88,7 +88,7 @@ Optional:
 
 - `cidr` (String)
 - `region` (String)
-- `zone_ids` (List of String) AWS only. Availability zone IDs (for example use1-az1) in which to create the VPC's subnets, in this order. Each must be one of the region's YugabyteDB Aeon zones. When omitted, YugabyteDB Aeon chooses the zones.
+- `zone_ids` (List of String) AWS only. Availability zone IDs (for example use1-az1) in which to create the VPC's subnets, in this order. Each must be one of the region's YugabyteDB Aeon zones. When omitted, YugabyteDB Aeon chooses the zones, and an existing VPC's zone IDs are read from it.
 
 Read-Only:
 

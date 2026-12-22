@@ -19,6 +19,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -39,7 +41,8 @@ var vpcZoneAttrTypes = map[string]attr.Type{
 
 const (
 	vpcZoneIDsDescription = "AWS only. Availability zone IDs (for example use1-az1) in which to create the VPC's subnets, in this order. " +
-		"Each must be one of the region's YugabyteDB Aeon zones. When omitted, YugabyteDB Aeon chooses the zones."
+		"Each must be one of the region's YugabyteDB Aeon zones. When omitted, YugabyteDB Aeon chooses the zones, " +
+		"and an existing VPC's zone IDs are read from it."
 	vpcZoneIDsReadDescription = "AWS only. The availability zone IDs the VPC's subnets were created in, in the order they were given. " +
 		"Null when YugabyteDB Aeon chose the zones."
 	vpcZonesDescription = "AWS only. The availability zones chosen for this VPC, as the zone ID and the zone name in " +
@@ -98,6 +101,10 @@ func (r *resourceVPC) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 							Description: vpcZoneIDsDescription,
 							ElementType: types.StringType,
 							Optional:    true,
+							// Left out, they are the zones the server chose, so a VPC created with zone IDs
+							// elsewhere, for example with the CLI, plans no change that Update cannot make.
+							Computed:      true,
+							PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 							Validators: []validator.List{
 								listvalidator.SizeAtLeast(1),
 								listvalidator.UniqueValues(),
@@ -544,9 +551,10 @@ func vpcZonesValue(zones []openapiclient.AvailabilityZoneMapping) types.List {
 }
 
 // keepRegionOrder returns the regions read from the API in the order of prior, the planned or
-// state value, when both have the same regions with the same cidr and zone_ids. Otherwise it
-// returns them as read. The values always come from what was read, so that the computed zones,
-// unknown in a plan, are known.
+// state value, when both have the same regions with the same cidr and zone_ids. Planned zone_ids
+// not known yet, as when they are left out of a create, match any. Otherwise it returns the
+// regions as read. The values always come from what was read, so that the computed zone_ids and
+// zones, unknown in a plan, are known.
 func keepRegionOrder(read, prior []VPCRegionInfo) []VPCRegionInfo {
 	if len(read) == 0 && len(prior) == 0 {
 		return prior
@@ -561,7 +569,7 @@ func keepRegionOrder(read, prior []VPCRegionInfo) []VPCRegionInfo {
 	kept := make([]VPCRegionInfo, len(prior))
 	for i, p := range prior {
 		info, ok := byRegion[p.Region.ValueString()]
-		if !ok || !p.Region.Equal(info.Region) || !p.CIDR.Equal(info.CIDR) || !p.ZoneIDs.Equal(info.ZoneIDs) {
+		if !ok || !p.Region.Equal(info.Region) || !p.CIDR.Equal(info.CIDR) || (!p.ZoneIDs.IsUnknown() && !p.ZoneIDs.Equal(info.ZoneIDs)) {
 			return read
 		}
 		delete(byRegion, p.Region.ValueString())
