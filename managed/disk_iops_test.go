@@ -251,19 +251,29 @@ func TestDiskIopsSetOnGcpAndAzure(t *testing.T) {
 	})
 }
 
-// While custom IOPS are off, the API refuses them for new nodes and ignores them for existing
-// ones. Both must reach the user.
+// While custom IOPS are off, the API refuses any IOPS but the ones a node has. Older versions of it
+// ignore them for existing nodes instead. Both must reach the user.
 func TestDiskIopsNotEnabled(t *testing.T) {
 	eachDiskKind(t, gcpAndAzure, func(t *testing.T, k diskKind, cloud string) {
 		api := &fakeDiskAPI{cloud: cloud, newIops: iopsOf(4500)}
 		h := newTfHarnessFor(t, api)
 		custom := k.config(cloud, diskRegion{"ra", 1, 4, 5000})
-		if _, diags := h.apply(k.resource, tftypes.Value{}, custom); !hasErrors(diags) || !strings.Contains(diagText(diags), "only supported on AWS") {
+		if _, diags := h.apply(k.resource, tftypes.Value{}, custom); !hasErrors(diags) || !strings.Contains(diagText(diags), "are not enabled for this account") {
 			t.Fatalf("create: want the API's error, got %q", diagText(diags))
 		}
 		unset := k.config(cloud, diskRegion{"ra", 1, 4, nil})
 		state := mustApply(t, h, k.resource, tftypes.Value{}, unset)
-		state, diags := h.apply(k.resource, state, custom)
+		mustApply(t, h, k.resource, state, k.config(cloud, diskRegion{"ra", 1, 4, 4500}))
+
+		// The API refuses the whole edit, so the node count does not change either.
+		_, diags := h.apply(k.resource, state, k.config(cloud, diskRegion{"ra", 2, 4, 5000}))
+		if !hasErrors(diags) || !strings.Contains(diagText(diags), "are not enabled for this account") {
+			t.Fatalf("update: want the API's error, got %q", diagText(diags))
+		}
+		requirePlanNoop(t, h, k.resource, h.read(k.resource, state), unset)
+
+		api.ignoresIops = true
+		state, diags = h.apply(k.resource, state, custom)
 		if !hasErrors(diags) || !strings.Contains(diagText(diags), "5000 was requested, but YugabyteDB Aeon kept 4500") {
 			t.Fatalf("update: got %q", diagText(diags))
 		}

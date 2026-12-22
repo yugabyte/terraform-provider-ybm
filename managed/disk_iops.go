@@ -61,8 +61,8 @@ func checkReadReplicaDiskIops(planned, current []ReadReplicaInfo) diag.Diagnosti
 // plan with an error that blames the provider, and taints a resource it has just created.
 //
 //   - disk_iops = 0 sends no IOPS, so the API picks them. State keeps the 0, with a warning.
-//   - Any other difference means that the API ignored the requested IOPS, as it does for existing
-//     nodes while custom disk IOPS are not enabled for the account. That is an error.
+//   - Any other difference means that the API ignored the requested IOPS, as older versions of it
+//     do for existing nodes while custom disk IOPS are not enabled for the account. That is an error.
 func settleDiskIops(diags *diag.Diagnostics, cloud, where string, planned, actual types.Int64) types.Int64 {
 	if !isGcpOrAzure(cloud) || planned.IsNull() || planned.IsUnknown() || planned.Equal(actual) {
 		return actual

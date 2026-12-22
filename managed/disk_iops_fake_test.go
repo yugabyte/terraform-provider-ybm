@@ -20,6 +20,9 @@ type fakeDiskAPI struct {
 	cloud string
 	// customIops is the server setting that lets customers set IOPS on GCP and Azure.
 	customIops bool
+	// ignoresIops makes the API keep the IOPS of an existing node without refusing other ones, while
+	// customIops is off, as older versions of the API do.
+	ignoresIops bool
 	// newIops is the IOPS recorded for a node that has none: nil for disks without configurable
 	// IOPS (GCP PD-SSD, Azure Premium SSD v1).
 	newIops  *int
@@ -71,11 +74,12 @@ func (f *fakeDiskAPI) resolveIops(requested, existing *int) (*int, string) {
 		return iopsOf(3000), ""
 	}
 	if !f.customIops {
+		if requested != nil && (existing == nil || *existing != *requested) && !(existing != nil && f.ignoresIops) {
+			name := map[string]string{"GCP": "GCP", "AZURE": "Azure"}[f.cloud]
+			return nil, fmt.Sprintf("Custom disk IOPS on %s are not enabled for this account", name)
+		}
 		if existing != nil {
 			return existing, ""
-		}
-		if requested != nil {
-			return nil, "Custom disk IOPS are only supported on AWS"
 		}
 		return f.newIops, ""
 	}
