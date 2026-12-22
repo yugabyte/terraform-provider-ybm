@@ -479,3 +479,43 @@ func TestVPCPeeringUpdateRefusesOtherChanges(t *testing.T) {
 		t.Errorf("the update changed the peering: %v", fake.writes()[writes:])
 	}
 }
+
+// More than one CIDR on GCP fails at plan time. One CIDR, or the deprecated cidr, still works.
+func TestVPCPeeringGCPAllowsOneCIDR(t *testing.T) {
+	h, _ := newPeeringHarness(t)
+	typ := h.resourceType(testPeeringResource)
+	gcp := func(infoAttrs map[string]interface{}) map[string]interface{} {
+		info := map[string]interface{}{"cloud": "GCP", "project": "gcp-project", "vpc_id": "app-network"}
+		for k, v := range infoAttrs {
+			info[k] = v
+		}
+		return map[string]interface{}{"name": "app-peer", "yugabytedb_vpc_id": "aeon-vpc", "application_vpc_info": info}
+	}
+	for name, tc := range map[string]struct {
+		attrs   map[string]interface{}
+		wantErr bool
+	}{
+		"two cidrs": {map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}}, true},
+		"one cidr":  {map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}, false},
+		"cidr":      {map[string]interface{}{"cidr": "10.0.0.0/16"}, false},
+		"no CIDR":   {map[string]interface{}{}, false},
+		"AWS, two":  {nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := gcp(tc.attrs)
+			if tc.attrs == nil {
+				config = awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}})
+			}
+			resp, err := h.srv.ValidateResourceConfig(context.Background(), &tfprotov6.ValidateResourceConfigRequest{
+				TypeName: testPeeringResource, Config: dynamic(t, typ, tfObject(t, typ, config)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotErr := strings.Contains(diagText(resp.Diagnostics), "Only one CIDR on GCP")
+			if gotErr != tc.wantErr {
+				t.Errorf("got %s, want the GCP error %v", diagText(resp.Diagnostics), tc.wantErr)
+			}
+		})
+	}
+}

@@ -100,7 +100,7 @@ func (r *resourceVPCPeering) Schema(_ context.Context, _ resource.SchemaRequest,
 						},
 					},
 					"cidrs": schema.SetAttribute{
-						Description: "The CIDRs of the VPC in which the application is deployed. Required for AWS, unless cidr is set. The order does not matter. " +
+						Description: "The CIDRs of the VPC in which the application is deployed. Required for AWS, unless cidr is set. At most one on GCP. The order does not matter. " +
 							"A change replaces the VPC peering. While cidrs is set, a CIDR added to the peering outside Terraform also makes the next apply replace the peering: add the CIDR to cidrs instead.",
 						ElementType: types.StringType,
 						Computed:    true,
@@ -135,6 +135,26 @@ func (r *resourceVPCPeering) Configure(_ context.Context, req resource.Configure
 
 type resourceVPCPeering struct {
 	p provider
+}
+
+var _ resource.ResourceWithValidateConfig = &resourceVPCPeering{}
+
+// ValidateConfig refuses more than one CIDR on GCP at plan time. Multiple CIDRs on a peering are an
+// AWS feature: GCP peering exchanges subnet routes by itself, and uses the CIDRs only to check for
+// overlap with the YugabyteDB Aeon VPC. One CIDR stays allowed, so a GCP config can move off the
+// deprecated cidr.
+func (r resourceVPCPeering) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cloud types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("application_vpc_info").AtName("cloud"), &cloud)...)
+	_, cidrs := vpcPeeringCIDRsInConfig(ctx, req.Config, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() || cloud.IsNull() || cloud.IsUnknown() || cloud.ValueString() != "GCP" {
+		return
+	}
+	// An unknown set, or one with unknown elements, may still hold one CIDR: the API checks it then.
+	if values, ok := knownStrings(ctx, cidrs); ok && len(values) > 1 {
+		resp.Diagnostics.AddAttributeError(path.Root("application_vpc_info").AtName("cidrs"), "Only one CIDR on GCP",
+			"More than one CIDR on a VPC peering is supported only for AWS. Set at most one CIDR in cidrs for GCP.")
+	}
 }
 
 func getVPCPeeringPlan(ctx context.Context, plan tfsdk.Plan, vpcPeering *VPCPeering) diag.Diagnostics {
