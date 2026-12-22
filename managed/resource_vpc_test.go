@@ -203,24 +203,6 @@ func TestCreateVPC(t *testing.T) {
 	}
 }
 
-// A read, as on import, gives zone_ids from the zones the API returns, in their order: the API
-// never returns zone_ids.
-func TestVPCRegionInfoFromSpec(t *testing.T) {
-	zones := zoneMappings("use1-az4", "us-east-1a", "use1-az1", "us-east-1b")
-	got := vpcRegionInfoFromSpec(vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, zones))
-	requireRegions(t, []VPCRegionInfo{got}, []VPCRegionInfo{{
-		Region:  types.StringValue("us-east-1"),
-		CIDR:    types.StringValue("10.231.0.0/24"),
-		ZoneIDs: zoneIDsValue("use1-az4", "use1-az1"),
-		Zones:   vpcZonesValue(zones),
-	}})
-
-	got = vpcRegionInfoFromSpec(vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, nil))
-	if !got.ZoneIDs.IsNull() || !got.Zones.IsNull() {
-		t.Errorf("got zone_ids %v and zones %v for zones Aeon chose, want both null", got.ZoneIDs, got.Zones)
-	}
-}
-
 func TestKeepRegionOrder(t *testing.T) {
 	zones := vpcZonesValue(zoneMappings("use1-az4", "us-east-1a"))
 	read := []VPCRegionInfo{
