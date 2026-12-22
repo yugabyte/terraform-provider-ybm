@@ -648,7 +648,16 @@ func newTfHarness(t *testing.T) *tfHarness {
 	fastByocConflictRetries(t)
 
 	fake := newFakeYcp()
-	server := httptest.NewServer(fake)
+	h := newTfHarnessFor(t, fake)
+	h.fake = fake
+	return h
+}
+
+// newTfHarnessFor returns a harness whose provider is configured against handler, a fake of the
+// API that a test needs.
+func newTfHarnessFor(t *testing.T, handler http.Handler) *tfHarness {
+	t.Helper()
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	u, _ := url.Parse(server.URL)
 
@@ -664,7 +673,7 @@ func newTfHarness(t *testing.T) *tfHarness {
 	if err != nil || hasErrors(resp.Diagnostics) {
 		t.Fatalf("configure: %v %v", err, resp.Diagnostics)
 	}
-	return &tfHarness{t: t, srv: srv, fake: fake, host: u.Host}
+	return &tfHarness{t: t, srv: srv, host: u.Host}
 }
 
 // client returns an API client of the fake YCP, for calling the provider's functions directly.
