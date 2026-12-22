@@ -132,7 +132,7 @@ func (r *resourceCluster) Schema(_ context.Context, _ resource.SchemaRequest, re
 						},
 					},
 					"disk_iops": schema.Int64Attribute{
-						Description: "Disk IOPS of the nodes of the region.",
+						Description: "The disk IOPS of each node in the region. Can be set on AWS clusters, on GCP clusters whose nodes use Hyperdisk Balanced disks, and on Azure clusters whose nodes use Premium SSD v2 disks. Must be a multiple of 1000 and at least 3000. The maximum depends on the cloud, disk size and number of vCPUs. If unset, YugabyteDB Aeon chooses the value. 0 when the disk type has no configurable IOPS.",
 						Optional:    true,
 						Computed:    true,
 						Validators: []validator.Int64{
@@ -724,7 +724,7 @@ func (r *resourceCluster) Schema(_ context.Context, _ resource.SchemaRequest, re
 					},
 				},
 				"disk_iops": schema.Int64Attribute{
-					Description: "Disk IOPS of the node.",
+					Description: "The disk IOPS of each node. Can be set on AWS clusters, on GCP clusters whose nodes use Hyperdisk Balanced disks, and on Azure clusters whose nodes use Premium SSD v2 disks. Must be a multiple of 1000 and at least 3000. The maximum depends on the cloud, disk size and number of vCPUs. If unset, YugabyteDB Aeon chooses the value. 0 when the disk type has no configurable IOPS.",
 					Computed:    true,
 					Optional:    true,
 					Validators: []validator.Int64{
@@ -1706,10 +1706,9 @@ func (r resourceCluster) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
-	if plan.NodeConfig != nil && !plan.NodeConfig.DiskIops.IsNull() && !plan.NodeConfig.DiskIops.IsUnknown() {
-		isValid, err := util.IsDiskIopsValid(plan.CloudType.ValueString(), plan.ClusterTier.ValueString(), plan.NodeConfig.DiskIops.ValueInt64())
-		if !isValid {
-			resp.Diagnostics.AddError("Invalid disk IOPS", err)
+	if plan.NodeConfig != nil {
+		if message := checkDiskIops(plan.CloudType.ValueString(), plan.ClusterTier.ValueString(), plan.NodeConfig.DiskIops, types.Int64Null()); message != "" {
+			resp.Diagnostics.AddError("Invalid disk IOPS", message)
 			return
 		}
 	}
@@ -1737,12 +1736,9 @@ func (r resourceCluster) Create(ctx context.Context, req resource.CreateRequest,
 			return
 		}
 
-		if !regionInfo.DiskIops.IsUnknown() && !regionInfo.DiskIops.IsNull() {
-			isValid, err := util.IsDiskIopsValid(plan.CloudType.ValueString(), plan.ClusterTier.ValueString(), regionInfo.DiskIops.ValueInt64())
-			if !isValid {
-				resp.Diagnostics.AddError("Invalid disk IOPS in "+regionInfo.Region.ValueString(), err)
-				return
-			}
+		if message := checkDiskIops(plan.CloudType.ValueString(), plan.ClusterTier.ValueString(), regionInfo.DiskIops, types.Int64Null()); message != "" {
+			resp.Diagnostics.AddError("Invalid disk IOPS in "+regionInfo.Region.ValueString(), message)
+			return
 		}
 
 		// Validate that backup replication targets are not provided during cluster creation
@@ -2086,6 +2082,7 @@ func (r resourceCluster) Create(ctx context.Context, req resource.CreateRequest,
 	alignGcpBackupReplicationRegionOrder(&cluster, getGeoGcpReplicationRegionReferenceOrder(plan.BackupReplicationSpec))
 
 	applyIgnoredNumNodesChanges(&cluster, plan.ClusterRegionInfo)
+	settleClusterDiskIops(&resp.Diagnostics, plan, &cluster)
 
 	diags := resp.State.Set(ctx, &cluster)
 	resp.Diagnostics.Append(diags...)
@@ -2906,10 +2903,11 @@ func (r resourceCluster) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 
-	if plan.NodeConfig != nil && !plan.NodeConfig.DiskIops.IsNull() && !plan.NodeConfig.DiskIops.IsUnknown() {
-		isValid, err := util.IsDiskIopsValid(plan.CloudType.ValueString(), plan.ClusterTier.ValueString(), plan.NodeConfig.DiskIops.ValueInt64())
-		if !isValid {
-			resp.Diagnostics.AddError("Invalid disk IOPS", err)
+	if plan.NodeConfig != nil {
+		var current types.Int64
+		req.State.GetAttribute(ctx, path.Root("node_config").AtName("disk_iops"), &current)
+		if message := checkDiskIops(plan.CloudType.ValueString(), plan.ClusterTier.ValueString(), plan.NodeConfig.DiskIops, current); message != "" {
+			resp.Diagnostics.AddError("Invalid disk IOPS", message)
 			return
 		}
 	}
@@ -2983,18 +2981,16 @@ func (r resourceCluster) Update(ctx context.Context, req resource.UpdateRequest,
 		}
 	}
 
+	stateRegions := regionInfoByRegion(state.ClusterRegionInfo)
 	for _, regionInfo := range plan.ClusterRegionInfo {
 		if !regionInfo.DiskSizeGb.IsUnknown() && !util.IsDiskSizeValid(plan.ClusterTier.ValueString(), regionInfo.DiskSizeGb.ValueInt64()) {
 			resp.Diagnostics.AddError("Invalid disk size in "+regionInfo.Region.ValueString(), "The disk size for a paid cluster must be at least 50 GB.")
 			return
 		}
 
-		if !(regionInfo.DiskIops.IsUnknown() || regionInfo.DiskIops.IsNull()) {
-			isValid, err := util.IsDiskIopsValid(plan.CloudType.ValueString(), plan.ClusterTier.ValueString(), regionInfo.DiskIops.ValueInt64())
-			if !isValid {
-				resp.Diagnostics.AddError("Invalid disk IOPS in "+regionInfo.Region.ValueString(), err)
-				return
-			}
+		if message := checkDiskIops(plan.CloudType.ValueString(), plan.ClusterTier.ValueString(), regionInfo.DiskIops, stateRegions[regionInfo.Region.ValueString()].DiskIops); message != "" {
+			resp.Diagnostics.AddError("Invalid disk IOPS in "+regionInfo.Region.ValueString(), message)
+			return
 		}
 	}
 
@@ -3317,6 +3313,7 @@ func (r resourceCluster) Update(ctx context.Context, req resource.UpdateRequest,
 	alignGcpBackupReplicationRegionOrder(&cluster, getGeoGcpReplicationRegionReferenceOrder(plan.BackupReplicationSpec))
 
 	applyIgnoredNumNodesChanges(&cluster, plan.ClusterRegionInfo)
+	settleClusterDiskIops(&resp.Diagnostics, plan, &cluster)
 
 	diags := resp.State.Set(ctx, &cluster)
 	resp.Diagnostics.Append(diags...)

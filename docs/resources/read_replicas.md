@@ -76,7 +76,7 @@ Required:
 
 Optional:
 
-- `disk_iops` (Number)
+- `disk_iops` (Number) The disk IOPS of each node. Can be set on AWS read replicas, on GCP read replicas whose nodes use Hyperdisk Balanced disks, and on Azure read replicas whose nodes use Premium SSD v2 disks. Must be a multiple of 1000 and at least 3000. The maximum depends on the cloud, disk size and number of vCPUs. If unset, YugabyteDB Aeon chooses the value. 0 when the disk type has no configurable IOPS.
 
 ## Import
 
