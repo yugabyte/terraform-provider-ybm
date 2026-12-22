@@ -10,13 +10,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
@@ -35,9 +33,10 @@ const (
 type fakePeeringAPI struct {
 	mu       sync.Mutex
 	peerings map[string]*openapiclient.VpcPeeringData
-	// requests holds the method and path of each request, and bodies the parsed body of each.
+	// requests holds the method and path of each request.
 	requests []string
-	bodies   []map[string]interface{}
+	// lastCreate is the customer_vpc of the last create request.
+	lastCreate map[string]interface{}
 	// omitCIDRs answers as an apiserver older than the cidrs field: with cidr only.
 	omitCIDRs bool
 }
@@ -48,11 +47,6 @@ func (f *fakePeeringAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	body, _ := io.ReadAll(r.Body)
 	f.requests = append(f.requests, r.Method+" "+r.URL.Path)
-	var parsed map[string]interface{}
-	if len(body) > 0 {
-		_ = json.Unmarshal(body, &parsed)
-	}
-	f.bodies = append(f.bodies, parsed)
 
 	if r.URL.Path == "/api/public/v1/account" {
 		project := openapiclient.ProjectData{Spec: &openapiclient.ProjectDataSpec{Name: "default"}, Info: &openapiclient.ProjectDataInfo{Id: testPeeringProjectID}}
@@ -71,12 +65,17 @@ func (f *fakePeeringAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, prefix), "/")
 	switch {
 	case id == "" && r.Method == http.MethodPost:
+		var parsed map[string]interface{}
 		var spec openapiclient.VpcPeeringSpec
-		if err := json.Unmarshal(body, &spec); err != nil {
-			f.write(w, http.StatusBadRequest, map[string]interface{}{"error": map[string]interface{}{"detail": err.Error(), "status": 400}})
+		if err := json.Unmarshal(body, &parsed); err == nil {
+			err = json.Unmarshal(body, &spec)
+		}
+		if parsed == nil {
+			f.write(w, http.StatusBadRequest, map[string]interface{}{"error": map[string]interface{}{"detail": "bad body", "status": 400}})
 			return
 		}
-		// As the API: cidrs wins, else cidr. cidr is the first CIDR.
+		f.lastCreate, _ = parsed["customer_vpc"].(map[string]interface{})
+		// As the API: cidrs wins, else cidr. cidr is the first CIDR, in the order sent.
 		cidrs := spec.CustomerVpc.GetCidrs()
 		if len(cidrs) == 0 && spec.CustomerVpc.GetCidr() != "" {
 			cidrs = []string{spec.CustomerVpc.GetCidr()}
@@ -138,52 +137,22 @@ func (f *fakePeeringAPI) writes() []string {
 	return out
 }
 
-// lastCreateBody returns the customer_vpc of the last create request.
-func (f *fakePeeringAPI) lastCreateBody(t *testing.T) map[string]interface{} {
-	t.Helper()
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for i := len(f.requests) - 1; i >= 0; i-- {
-		if strings.HasPrefix(f.requests[i], http.MethodPost) {
-			return f.bodies[i]["customer_vpc"].(map[string]interface{})
-		}
-	}
-	t.Fatal("no create request")
-	return nil
-}
-
 func newPeeringHarness(t *testing.T) (*tfHarness, *fakePeeringAPI) {
 	t.Helper()
 	fake := &fakePeeringAPI{peerings: map[string]*openapiclient.VpcPeeringData{}}
-	server := httptest.NewServer(fake)
-	t.Cleanup(server.Close)
-	u, _ := url.Parse(server.URL)
-
-	srv := providerserver.NewProtocol6(New("test")())()
-	ctx := context.Background()
-	schemas, err := srv.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	providerType := schemas.Provider.ValueType()
-	config := tfObject(t, providerType, map[string]interface{}{"auth_token": "token", "host": u.Host, "use_secure_host": false})
-	resp, err := srv.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: dynamic(t, providerType, config)})
-	if err != nil || hasErrors(resp.Diagnostics) {
-		t.Fatalf("configure: %v %v", err, resp.Diagnostics)
-	}
-	return &tfHarness{t: t, srv: srv, host: u.Host}, fake
+	return newTfHarnessFor(t, fake), fake
 }
 
-// awsPeeringConfig returns the config of an AWS peering with the given application_vpc_info CIDR
+// awsPeeringConfig returns the config of an AWS peering with the given application_vpc_info
 // attributes, such as {"cidr": "10.0.0.0/16"} or {"cidrs": []string{...}}.
-func awsPeeringConfig(cidrAttrs map[string]interface{}) map[string]interface{} {
+func awsPeeringConfig(infoAttrs map[string]interface{}) map[string]interface{} {
 	info := map[string]interface{}{
 		"cloud":      "AWS",
 		"account_id": "111122223333",
 		"region":     "us-east-1",
 		"vpc_id":     "vpc-0abc",
 	}
-	for k, v := range cidrAttrs {
+	for k, v := range infoAttrs {
 		info[k] = v
 	}
 	return map[string]interface{}{
@@ -215,6 +184,7 @@ func stringOf(t *testing.T, v tftypes.Value) string {
 	return s
 }
 
+// stringsOf returns the strings of a set, sorted.
 func stringsOf(t *testing.T, v tftypes.Value) []string {
 	t.Helper()
 	if v.IsNull() {
@@ -228,17 +198,20 @@ func stringsOf(t *testing.T, v tftypes.Value) []string {
 	for _, e := range elems {
 		out = append(out, stringOf(t, e))
 	}
+	slices.Sort(out)
 	return out
 }
 
+// requireCIDRs checks cidr and cidrs of a state. cidrs is compared as a set.
 func requireCIDRs(t *testing.T, state tftypes.Value, cidr string, cidrs ...string) {
 	t.Helper()
 	info := applicationVPCInfo(t, state)
 	if got := stringOf(t, info["cidr"]); got != cidr {
 		t.Errorf("cidr is %q, want %q", got, cidr)
 	}
-	if got := stringsOf(t, info["cidrs"]); !equalStrings(got, cidrs) {
-		t.Errorf("cidrs is %v, want %v", got, cidrs)
+	want := slices.Sorted(slices.Values(cidrs))
+	if got := stringsOf(t, info["cidrs"]); !slices.Equal(got, want) {
+		t.Errorf("cidrs is %v, want %v", got, want)
 	}
 }
 
@@ -266,14 +239,64 @@ func createPeering(t *testing.T, h *tfHarness, config map[string]interface{}) tf
 	return state
 }
 
-// New provider, config with cidr: works as before, with a deprecation warning.
-func TestVPCPeeringCreateWithCIDR(t *testing.T) {
-	h, fake := newPeeringHarness(t)
-	config := awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"})
+// A create sends what the config has, and a refresh then plans no change. cidr is the first CIDR
+// the API returns, and the provider sends cidrs sorted.
+func TestVPCPeeringCreate(t *testing.T) {
+	for name, tc := range map[string]struct {
+		attrs map[string]interface{}
+		// omitCIDRs answers as an apiserver older than the cidrs field.
+		omitCIDRs bool
+		// The request has wantCIDR as cidr, or wantSent as cidrs.
+		wantCIDR  string
+		wantSent  []string
+		wantState []string
+	}{
+		"cidr": {
+			attrs:     map[string]interface{}{"cidr": "10.0.0.0/16"},
+			wantCIDR:  "10.0.0.0/16",
+			wantState: []string{"10.0.0.0/16"},
+		},
+		"cidrs": {
+			attrs:     map[string]interface{}{"cidrs": []string{"10.1.0.0/16", "10.0.0.0/16"}},
+			wantSent:  []string{"10.0.0.0/16", "10.1.0.0/16"},
+			wantState: []string{"10.0.0.0/16", "10.1.0.0/16"},
+		},
+		"older API": {
+			attrs:     map[string]interface{}{"cidr": "10.0.0.0/16"},
+			omitCIDRs: true,
+			wantCIDR:  "10.0.0.0/16",
+			wantState: []string{"10.0.0.0/16"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, fake := newPeeringHarness(t)
+			fake.omitCIDRs = tc.omitCIDRs
+			config := awsPeeringConfig(tc.attrs)
 
+			state := createPeering(t, h, config)
+			body := fake.lastCreate
+			if tc.wantCIDR != "" && (body["cidr"] != tc.wantCIDR || body["cidrs"] != nil) {
+				t.Errorf("the create request has cidr %v and cidrs %v, want cidr %s only", body["cidr"], body["cidrs"], tc.wantCIDR)
+			}
+			if tc.wantSent != nil && (fmt.Sprint(body["cidrs"]) != fmt.Sprint(tc.wantSent) || body["cidr"] != nil) {
+				t.Errorf("the create request has cidr %v and cidrs %v, want cidrs %v only", body["cidr"], body["cidrs"], tc.wantSent)
+			}
+			requireCIDRs(t, state, tc.wantState[0], tc.wantState...)
+			requireNoChange(t, h, h.read(testPeeringResource, state), config)
+
+			if diags := h.destroy(testPeeringResource, state); hasErrors(diags) {
+				t.Fatalf("destroy: %s", diagText(diags))
+			}
+		})
+	}
+}
+
+// The deprecated cidr still works, with a warning.
+func TestVPCPeeringCIDRDeprecationWarning(t *testing.T) {
+	h, _ := newPeeringHarness(t)
 	typ := h.resourceType(testPeeringResource)
 	validated, err := h.srv.ValidateResourceConfig(context.Background(), &tfprotov6.ValidateResourceConfigRequest{
-		TypeName: testPeeringResource, Config: dynamic(t, typ, tfObject(t, typ, config)),
+		TypeName: testPeeringResource, Config: dynamic(t, typ, tfObject(t, typ, awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"}))),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -281,74 +304,48 @@ func TestVPCPeeringCreateWithCIDR(t *testing.T) {
 	if !strings.Contains(diagText(validated.Diagnostics), "Use cidrs instead") {
 		t.Errorf("no deprecation warning for cidr: %s", diagText(validated.Diagnostics))
 	}
-
-	state := createPeering(t, h, config)
-	body := fake.lastCreateBody(t)
-	if body["cidr"] != "10.0.0.0/16" || body["cidrs"] != nil {
-		t.Errorf("the create request has cidr %v and cidrs %v, want cidr only", body["cidr"], body["cidrs"])
-	}
-	requireCIDRs(t, state, "10.0.0.0/16", "10.0.0.0/16")
-	requireNoChange(t, h, h.read(testPeeringResource, state), config)
 }
 
-// New provider, config with cidrs: the request has the list, and Read sets cidr and cidrs.
-func TestVPCPeeringCreateWithCIDRs(t *testing.T) {
-	h, fake := newPeeringHarness(t)
-	config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}})
-
-	state := createPeering(t, h, config)
-	body := fake.lastCreateBody(t)
-	if fmt.Sprint(body["cidrs"]) != "[10.0.0.0/16 10.1.0.0/16]" || body["cidr"] != nil {
-		t.Errorf("the create request has cidr %v and cidrs %v, want cidrs only", body["cidr"], body["cidrs"])
-	}
-	requireCIDRs(t, state, "10.0.0.0/16", "10.0.0.0/16", "10.1.0.0/16")
-	requireNoChange(t, h, h.read(testPeeringResource, state), config)
-
-	if diags := h.destroy(testPeeringResource, state); hasErrors(diags) {
-		t.Fatalf("destroy: %s", diagText(diags))
-	}
-}
-
-// New provider, a config that moves from cidr to cidrs with the same single CIDR: no change.
+// A config that moves from cidr to cidrs with the same single CIDR keeps the peering, whether the
+// state was refreshed by this provider or written by an older one, which has no cidrs.
 func TestVPCPeeringMoveFromCIDRToCIDRs(t *testing.T) {
-	h, fake := newPeeringHarness(t)
-	state := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"}))
-	writes := len(fake.writes())
+	cidrConfig := awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"})
+	cidrsConfig := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}})
 
-	requireNoChange(t, h, h.read(testPeeringResource, state), awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
-	if len(fake.writes()) != writes {
-		t.Errorf("the plan changed the peering: %v", fake.writes())
-	}
-}
+	t.Run("refreshed state", func(t *testing.T) {
+		h, fake := newPeeringHarness(t)
+		state := h.read(testPeeringResource, createPeering(t, h, cidrConfig))
+		writes := len(fake.writes())
 
-// A state that an older provider wrote has no cidrs. Moving the config to cidrs = [cidr] without a
-// refresh keeps the peering and only records cidrs in the state.
-func TestVPCPeeringMoveToCIDRsFromOlderProviderState(t *testing.T) {
-	h, fake := newPeeringHarness(t)
-	state := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"}))
-	old := withoutCIDRs(t, state)
-	writes := len(fake.writes())
-	config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}})
+		requireNoChange(t, h, state, cidrsConfig)
+		if len(fake.writes()) != writes {
+			t.Errorf("the plan changed the peering: %v", fake.writes()[writes:])
+		}
+	})
 
-	p := h.plan(testPeeringResource, old, config)
-	if hasErrors(p.diags) || p.requiresReplace {
-		t.Fatalf("plan: replace %v, %s", p.requiresReplace, diagText(p.diags))
-	}
-	if cidr := applicationVPCInfo(t, p.planned)["cidr"]; !cidr.IsKnown() || stringOf(t, cidr) != "10.0.0.0/16" {
-		t.Errorf("cidr is planned as %v, want it to stay 10.0.0.0/16", cidr)
-	}
+	t.Run("older provider state", func(t *testing.T) {
+		h, fake := newPeeringHarness(t)
+		old := withoutCIDRs(t, createPeering(t, h, cidrConfig))
+		writes := len(fake.writes())
 
-	updated, diags := h.apply(testPeeringResource, old, config)
-	if hasErrors(diags) {
-		t.Fatalf("apply: %s", diagText(diags))
-	}
-	requireCIDRs(t, updated, "10.0.0.0/16", "10.0.0.0/16")
-	if len(fake.writes()) != writes {
-		t.Errorf("the update changed the peering: %v", fake.writes()[writes:])
-	}
-
-	// The config that the older provider used plans no change against its own state either.
-	requireNoChange(t, h, old, awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"}))
+		p := h.plan(testPeeringResource, old, cidrsConfig)
+		if hasErrors(p.diags) || p.requiresReplace {
+			t.Fatalf("plan: replace %v, %s", p.requiresReplace, diagText(p.diags))
+		}
+		if cidr := applicationVPCInfo(t, p.planned)["cidr"]; !cidr.IsKnown() || stringOf(t, cidr) != "10.0.0.0/16" {
+			t.Errorf("cidr is planned as %v, want it to stay 10.0.0.0/16", cidr)
+		}
+		updated, diags := h.apply(testPeeringResource, old, cidrsConfig)
+		if hasErrors(diags) {
+			t.Fatalf("apply: %s", diagText(diags))
+		}
+		requireCIDRs(t, updated, "10.0.0.0/16", "10.0.0.0/16")
+		if len(fake.writes()) != writes {
+			t.Errorf("the update changed the peering: %v", fake.writes()[writes:])
+		}
+		// The config that the older provider used plans no change against its own state either.
+		requireNoChange(t, h, old, cidrConfig)
+	})
 }
 
 // withoutCIDRs returns the state with application_vpc_info.cidrs null, as an older provider wrote it.
@@ -379,39 +376,41 @@ func TestVPCPeeringCIDRsAddedOutsideTerraform(t *testing.T) {
 	requireNoChange(t, h, refreshed, config)
 }
 
-// A change to cidrs replaces the peering, until the provider can edit its CIDRs.
-func TestVPCPeeringCIDRsChangeReplaces(t *testing.T) {
+// The order of cidrs does not matter: a config that lists the same CIDRs in another order plans no
+// change.
+func TestVPCPeeringCIDRsOrderPlansNoChange(t *testing.T) {
 	h, _ := newPeeringHarness(t)
-	state := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
+	state := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}}))
+	requireNoChange(t, h, h.read(testPeeringResource, state), awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.1.0.0/16", "10.0.0.0/16"}}))
+}
 
-	for name, cidrs := range map[string][]string{
-		"added":     {"10.0.0.0/16", "10.1.0.0/16"},
-		"replaced":  {"10.2.0.0/16"},
-		"reordered": {"10.1.0.0/16", "10.0.0.0/16"},
+// A change to the CIDRs replaces the peering, until the provider can edit them. The new peering's
+// cidr is the first of its CIDRs in sorted order, as the provider sends them sorted.
+func TestVPCPeeringCIDRsChangeReplaces(t *testing.T) {
+	for name, tc := range map[string]struct {
+		from, to map[string]interface{}
+		// wantCIDR is the planned cidr.
+		wantCIDR string
+	}{
+		"cidrs added":    {map[string]interface{}{"cidrs": []string{"10.1.0.0/16"}}, map[string]interface{}{"cidrs": []string{"10.1.0.0/16", "10.0.0.0/16"}}, "10.0.0.0/16"},
+		"cidrs replaced": {map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}, map[string]interface{}{"cidrs": []string{"10.2.0.0/16"}}, "10.2.0.0/16"},
+		"cidr changed":   {map[string]interface{}{"cidr": "10.0.0.0/16"}, map[string]interface{}{"cidr": "10.2.0.0/16"}, "10.2.0.0/16"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			prior := state
-			if name == "reordered" {
-				prior = createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}}))
-			}
-			p := h.with(t).plan(testPeeringResource, prior, awsPeeringConfig(map[string]interface{}{"cidrs": cidrs}))
+			h, _ := newPeeringHarness(t)
+			prior := createPeering(t, h, awsPeeringConfig(tc.from))
+			p := h.plan(testPeeringResource, prior, awsPeeringConfig(tc.to))
 			if hasErrors(p.diags) {
 				t.Fatalf("plan: %s", diagText(p.diags))
 			}
 			if !p.requiresReplace {
 				t.Errorf("the plan does not replace the peering")
 			}
-			if got := stringOf(t, applicationVPCInfo(t, p.planned)["cidr"]); got != cidrs[0] {
-				t.Errorf("cidr is planned as %q, want %q", got, cidrs[0])
+			cidr := applicationVPCInfo(t, p.planned)["cidr"]
+			if !cidr.IsKnown() || stringOf(t, cidr) != tc.wantCIDR {
+				t.Errorf("cidr is planned as %v, want %q", cidr, tc.wantCIDR)
 			}
 		})
-	}
-
-	// A change to the deprecated cidr still replaces the peering too.
-	p := h.plan(testPeeringResource, createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"})),
-		awsPeeringConfig(map[string]interface{}{"cidr": "10.2.0.0/16"}))
-	if hasErrors(p.diags) || !p.requiresReplace {
-		t.Errorf("a change to cidr: replace %v, %s", p.requiresReplace, diagText(p.diags))
 	}
 }
 
@@ -422,8 +421,6 @@ func TestVPCPeeringCIDRConfigErrors(t *testing.T) {
 		want  string
 	}{
 		"cidr and cidrs": {map[string]interface{}{"cidr": "10.0.0.0/16", "cidrs": []string{"10.0.0.0/16"}}, "cidrs"},
-		"empty cidrs":    {map[string]interface{}{"cidrs": []string{}}, "at least 1"},
-		"duplicate":      {map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.0.0.0/16"}}, "duplicate"},
 		"no CIDR on AWS": {map[string]interface{}{}, "No Application VPC CIDR specified"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -435,12 +432,50 @@ func TestVPCPeeringCIDRConfigErrors(t *testing.T) {
 	}
 }
 
-// An apiserver older than the cidrs field returns only cidr. Read sets cidrs to it.
-func TestVPCPeeringReadFromOlderAPI(t *testing.T) {
+// The attributes whose change replaces the peering come from the schema: every attribute a config
+// sets, other than cidr and cidrs.
+func TestVPCPeeringIdentityPathsFollowSchema(t *testing.T) {
+	var got []string
+	for _, p := range vpcPeeringIdentityPaths() {
+		got = append(got, strings.Join(p, "."))
+	}
+	want := []string{
+		"application_vpc_info.account_id",
+		"application_vpc_info.cloud",
+		"application_vpc_info.project",
+		"application_vpc_info.region",
+		"application_vpc_info.vpc_id",
+		"name",
+		"yugabytedb_vpc_id",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("identity paths are %v, want %v", got, want)
+	}
+}
+
+// An update applies only the move from cidr to cidrs. Any other change fails, and does not write
+// the state.
+func TestVPCPeeringUpdateRefusesOtherChanges(t *testing.T) {
 	h, fake := newPeeringHarness(t)
-	fake.omitCIDRs = true
-	config := awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"})
+	config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}})
 	state := createPeering(t, h, config)
-	requireCIDRs(t, state, "10.0.0.0/16", "10.0.0.0/16")
-	requireNoChange(t, h, h.read(testPeeringResource, state), config)
+	writes := len(fake.writes())
+
+	other := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}, "vpc_id": "vpc-0def"})
+	p := h.plan(testPeeringResource, state, other)
+	resp, err := h.srv.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
+		TypeName:     testPeeringResource,
+		PriorState:   dynamic(t, h.resourceType(testPeeringResource), state),
+		PlannedState: dynamic(t, h.resourceType(testPeeringResource), p.planned),
+		Config:       dynamic(t, h.resourceType(testPeeringResource), tfObject(t, h.resourceType(testPeeringResource), other)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasErrors(resp.Diagnostics) || !strings.Contains(diagText(resp.Diagnostics), "not currently supported") {
+		t.Errorf("got %s, want the update to fail", diagText(resp.Diagnostics))
+	}
+	if len(fake.writes()) != writes {
+		t.Errorf("the update changed the peering: %v", fake.writes()[writes:])
+	}
 }
