@@ -15,7 +15,7 @@ import (
 
 // planReadReplicasByRegion plans the computed attributes that a read replica does not configure
 // with the values its region has in state, wherever the region was in the list. Those of a new
-// region stay unknown, except cloud_type.
+// region stay unknown.
 func planReadReplicasByRegion(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() || req.Plan.Raw.Equal(req.State.Raw) {
 		return
@@ -30,10 +30,8 @@ func planReadReplicasByRegion(ctx context.Context, req resource.ModifyPlanReques
 	}
 
 	priorByRegion := map[string]ReadReplicaInfo{}
-	clouds := map[types.String]bool{}
 	for _, replica := range prior {
 		priorByRegion[replica.Region.ValueString()] = replica
-		clouds[replica.CloudType] = true
 	}
 
 	for i := range replicas.Elements() {
@@ -55,15 +53,18 @@ func planReadReplicasByRegion(ctx context.Context, req resource.ModifyPlanReques
 		}
 		replica, ok := priorByRegion[region.ValueString()]
 		if !ok {
-			// The API needs a cloud: use the one the other regions have, if they share it.
-			if len(clouds) == 1 {
-				keep(at.AtName("cloud_type"), prior[0].CloudType)
-			}
 			continue
 		}
 		keep(at.AtName("cloud_type"), replica.CloudType)
-		keep(at.AtName("vpc_id"), replica.VPCID)
-		keep(at.AtName("vpc_name"), replica.VPCName)
+		// vpc_id and vpc_name name the same VPC, and the configuration has one of them. When that one
+		// changes, the other stays unknown.
+		var vpcID, vpcName types.String
+		resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, at.AtName("vpc_id"), &vpcID)...)
+		resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, at.AtName("vpc_name"), &vpcName)...)
+		if vpcID.Equal(replica.VPCID) || vpcName.Equal(replica.VPCName) {
+			keep(at.AtName("vpc_id"), replica.VPCID)
+			keep(at.AtName("vpc_name"), replica.VPCName)
+		}
 		keep(at.AtName("multi_zone"), replica.MultiZone)
 		keep(at.AtName("endpoint"), replica.Endpoint)
 		keep(at.AtName("node_config").AtName("disk_iops"), replica.NodeConfig.DiskIops)

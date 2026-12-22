@@ -6,6 +6,7 @@ package managed
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -185,5 +186,66 @@ func TestReadReplicaUnknownRegion(t *testing.T) {
 	}
 	if endpoint := replicaItems(t, p.planned)[0]["endpoint"]; endpoint.IsKnown() {
 		t.Errorf("endpoint is planned as %v, want unknown", endpoint)
+	}
+}
+
+// The API refuses a new VPC for an existing region. The new vpc_id or vpc_name has to reach it, so
+// that the user sees why, and the other of the two must not be planned with the old VPC's value.
+func TestReadReplicaVpcChange(t *testing.T) {
+	const name = "ybm_read_replicas"
+	moved := replicaA
+	moved.vpc = "vpc-2"
+	for _, vpc := range []string{"vpc_id", "vpc_name"} {
+		t.Run(vpc, func(t *testing.T) {
+			api := &fakeReplicaAPI{cloud: "AWS"}
+			h := newTfHarnessFor(t, api)
+			state := mustApply(t, h, name, tftypes.Value{}, replicaConfig("AWS", vpc, true, replicaA, replicaB))
+			config := replicaConfig("AWS", vpc, true, moved, replicaB)
+
+			p := h.plan(name, state, config)
+			if hasErrors(p.diags) {
+				t.Fatal(diagText(p.diags))
+			}
+			other := map[string]string{"vpc_id": "vpc_name", "vpc_name": "vpc_id"}[vpc]
+			items := replicaItems(t, p.planned)
+			if items[0][other].IsKnown() {
+				t.Errorf("%s of the changed region is planned as %v, want unknown", other, items[0][other])
+			}
+			if !items[1][other].IsKnown() {
+				t.Errorf("%s of the unchanged region is planned as unknown", other)
+			}
+
+			state, diags := h.apply(name, state, config)
+			if !strings.Contains(diagText(diags), "Editing of vpc_id is not supported") {
+				t.Errorf("want the API's error, got %q", diagText(diags))
+			}
+			if sent := api.sent[0].Placement.VpcID; sent != "vpc-2" {
+				t.Errorf("sent VPC %s, want vpc-2", sent)
+			}
+			requireReplicas(t, "AWS", state, replicaA, replicaB)
+		})
+	}
+
+	// Naming the same VPC the other way changes nothing.
+	h := newTfHarnessFor(t, &fakeReplicaAPI{cloud: "AWS"})
+	state := mustApply(t, h, name, tftypes.Value{}, replicaConfig("AWS", "vpc_id", true, replicaA))
+	requirePlanNoop(t, h, name, state, replicaConfig("AWS", "vpc_name", true, replicaA))
+}
+
+// Without cloud_type, read replicas are created in the primary cluster's cloud, the only one the
+// API accepts.
+func TestReadReplicaCloudTypeUnset(t *testing.T) {
+	for _, cloud := range []string{"AWS", "GCP", "AZURE"} {
+		t.Run(cloud, func(t *testing.T) {
+			h := newTfHarnessFor(t, &fakeReplicaAPI{cloud: cloud})
+			const name = "ybm_read_replicas"
+			var state tftypes.Value
+			for _, replicas := range [][]testReplica{{replicaNew}, {replicaNew, {"rd", "vpc-2", false, 3000}}} {
+				config := replicaConfig(cloud, "vpc_id", false, replicas...)
+				state = mustApply(t, h, name, state, config)
+				requireReplicas(t, cloud, state, replicas...)
+				requirePlanNoop(t, h, name, h.read(name, state), config)
+			}
+		})
 	}
 }

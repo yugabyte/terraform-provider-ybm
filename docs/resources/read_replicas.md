@@ -57,7 +57,7 @@ Required:
 
 Optional:
 
-- `cloud_type` (String) The cloud provider where the read replica is deployed: AWS, AZURE or GCP. Default GCP.
+- `cloud_type` (String) The cloud provider where the read replica is deployed: AWS, AZURE or GCP. Defaults to the cloud of the primary cluster.
 - `multi_zone` (Boolean) Set whether to spread the nodes in this region across zones. Defaults to true.
 - `vpc_id` (String) The ID of the VPC where the read replica is deployed.
 - `vpc_name` (String) The name of the VPC where the read replica is deployed.

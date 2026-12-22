@@ -54,7 +54,7 @@ func (r *resourceReadReplicas) Schema(_ context.Context, _ resource.SchemaReques
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"cloud_type": schema.StringAttribute{
-							Description: "The cloud provider where the read replica is deployed: AWS, AZURE or GCP. Default GCP.",
+							Description: "The cloud provider where the read replica is deployed: AWS, AZURE or GCP. Defaults to the cloud of the primary cluster.",
 							Optional:    true,
 							Computed:    true,
 							Validators:  []validator.String{stringvalidator.OneOf("AWS", "GCP", "AZURE")},
@@ -153,9 +153,21 @@ func createReadReplicasSpec(ctx context.Context, apiClient *openapiclient.APICli
 	// Default tier "PAID" used for read replica. Tier is used to get memory from cpu cores using instance types.
 	tier := "PAID"
 
+	// The cloud of the primary cluster, looked up when a read replica does not configure one.
+	primaryCloud := ""
+
 	for _, readReplica := range readReplicasInfo {
 
 		cloud := readReplica.CloudType.ValueString()
+		if cloud == "" {
+			if primaryCloud == "" {
+				var message string
+				if primaryCloud, message = getClusterCloud(ctx, accountId, projectId, plan.PrimaryClusterID.ValueString(), apiClient); message != "" {
+					return nil, false, message
+				}
+			}
+			cloud = primaryCloud
+		}
 		region := readReplica.Region.ValueString()
 		numCores := int32(readReplica.NodeConfig.NumCores.ValueInt64())
 		memoryMb, memoryOK, message := getMemoryFromInstanceType(ctx, apiClient, accountId, cloud, tier, region, numCores)
@@ -200,6 +212,19 @@ func createReadReplicasSpec(ctx context.Context, apiClient *openapiclient.APICli
 
 	}
 	return readReplicasSpec, true, ""
+}
+
+// getClusterCloud returns the cloud of a cluster, or an error message.
+func getClusterCloud(ctx context.Context, accountId string, projectId string, clusterId string, apiClient *openapiclient.APIClient) (cloud string, errorMessage string) {
+	clusterResp, response, err := apiClient.ClusterApi.GetCluster(ctx, accountId, projectId, clusterId).Execute()
+	if err != nil {
+		return "", "unable to read the cloud of the primary cluster: " + getErrorMessage(response, err)
+	}
+	regions := clusterResp.Data.Spec.GetClusterRegionInfo()
+	if len(regions) == 0 {
+		return "", "unable to read the cloud of the primary cluster: it has no regions"
+	}
+	return string(regions[0].PlacementInfo.CloudInfo.GetCode()), ""
 }
 
 func getReadReplicasPlan(ctx context.Context, plan tfsdk.Plan, readReplicas *ReadReplicas) diag.Diagnostics {
