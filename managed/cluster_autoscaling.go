@@ -5,18 +5,22 @@
 package managed
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
+	"github.com/yugabyte/terraform-provider-ybm/managed/fflags"
+	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
 
 const autoscalerDriftWarningSummary = "Set ignore_num_nodes_changes to avoid Terraform drift"
-const autoscalerDriftWarningDetail = "When an autoscaler policy is ACTIVE, YugabyteDB Aeon may change the region's node count outside Terraform. " +
-	"Set cluster_region_info.ignore_num_nodes_changes = true on the corresponding ybm_cluster region so Terraform does not treat those changes as drift. " +
-	"If ignore_num_nodes_changes is already set to true for that region, no action is required. " +
-	"See the ybm_cluster ignore_num_nodes_changes attribute and the autoscaler-drift-handling example."
-
 const enableIgnoreNumNodesWithDriftErrorSummary = "Cannot enable ignore_num_nodes_changes while node-count drift exists"
 const disableIgnoreNumNodesWithDriftErrorSummary = "Cannot disable ignore_num_nodes_changes while node-count drift exists"
 
@@ -26,14 +30,114 @@ func ignoreNumNodesChangesEnabled(region RegionInfo) bool {
 		region.IgnoreNumNodesChanges.ValueBool()
 }
 
-// appendAutoscalerDriftWarning warns customers to set ignore_num_nodes_changes when
-// enabling an autoscaler policy, so they learn about drift prevention before it happens.
-func appendAutoscalerDriftWarning(diags *diag.Diagnostics, status string) {
-	if diags == nil || !strings.EqualFold(status, "ACTIVE") {
+// plannedRegionFlags records, per cluster and region, whether the planned ybm_cluster lacks
+// ignore_num_nodes_changes = true. A policy that takes its cluster_id from a ybm_cluster is planned
+// after it, in the same provider process, so it can look the answer up here.
+type plannedRegionFlags struct {
+	mu    sync.Mutex
+	lacks map[[2]string]bool
+}
+
+// record stores the planned regions of a cluster. A cluster that is about to be created has no ID
+// yet and is stored under "", where a region lacks the flag if it does in any such cluster.
+func (f *plannedRegionFlags) record(clusterID string, regions []RegionInfo) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.lacks == nil {
+		f.lacks = map[[2]string]bool{}
+	}
+	for _, region := range regions {
+		key := [2]string{clusterID, region.Region.ValueString()}
+		// An unknown flag may still turn out to be true, so it does not count as lacking.
+		lacks := !region.IgnoreNumNodesChanges.IsUnknown() && !ignoreNumNodesChangesEnabled(region)
+		f.lacks[key] = lacks || (clusterID == "" && f.lacks[key])
+	}
+}
+
+// lacksIgnore is false for a cluster that was not planned in this run: nothing is known about its
+// flag then, and that includes the apply phase of an unchanged cluster whose plan already warned.
+func (f *plannedRegionFlags) lacksIgnore(clusterID, region string) bool {
+	if f == nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lacks[[2]string{clusterID, region}]
+}
+
+// recordPlannedRegions records the planned cluster for the policies planned after it. It is only
+// advisory, so a plan whose regions cannot be decoded yet is skipped rather than reported.
+func recordPlannedRegions(ctx context.Context, plan tfsdk.Plan, flags *plannedRegionFlags) {
+	var clusterID types.String
+	var regionList types.List
+	if plan.GetAttribute(ctx, path.Root("cluster_id"), &clusterID).HasError() ||
+		plan.GetAttribute(ctx, path.Root("cluster_region_info"), &regionList).HasError() ||
+		regionList.IsNull() || regionList.IsUnknown() {
+		return
+	}
+	var regions []RegionInfo
+	if regionList.ElementsAs(ctx, &regions, false).HasError() {
+		return
+	}
+	flags.record(clusterID.ValueString(), regions)
+}
+
+func addAutoscalerDriftWarning(diags *diag.Diagnostics, regions []string) {
+	diags.AddWarning(
+		autoscalerDriftWarningSummary,
+		fmt.Sprintf(
+			"When an autoscaler policy is ACTIVE, YugabyteDB Aeon may change the region's node count outside Terraform. "+
+				"Set ignore_num_nodes_changes = true on the ybm_cluster cluster_region_info entry of %s so Terraform does not treat those changes as drift. "+
+				"See the ybm_cluster ignore_num_nodes_changes attribute and the autoscaler-drift-handling example.",
+			strings.Join(regions, ", "),
+		),
+	)
+}
+
+// warnIfAutoscaledWithoutIgnore warns at plan time about every region that has an ACTIVE
+// autoscaler policy while its configured ignore_num_nodes_changes is not true. A policy that is
+// only being activated by this plan is reported by ybm_autoscaler_policy instead.
+func warnIfAutoscaledWithoutIgnore(
+	ctx context.Context,
+	diags *diag.Diagnostics,
+	configRegions []RegionInfo,
+	accountID, projectID, clusterID types.String,
+	apiClient *openapiclient.APIClient,
+) {
+	if !fflags.IsFeatureFlagEnabled(fflags.Autoscaling) || apiClient == nil ||
+		accountID.ValueString() == "" || projectID.ValueString() == "" || clusterID.ValueString() == "" {
 		return
 	}
 
-	diags.AddWarning(autoscalerDriftWarningSummary, autoscalerDriftWarningDetail)
+	var affected []string
+	for _, region := range configRegions {
+		regionCode := region.Region.ValueString()
+		// An unknown flag may still turn out to be true, so it is not worth a warning.
+		if regionCode == "" || region.IgnoreNumNodesChanges.IsUnknown() || ignoreNumNodesChangesEnabled(region) {
+			continue
+		}
+		policy, response, err := apiClient.AutoscalerApi.GetAutoscalerPolicy(
+			ctx, accountID.ValueString(), projectID.ValueString(), clusterID.ValueString(), regionCode, "PRIMARY",
+		).Execute()
+		if err != nil {
+			// No policy is the usual case, and an advisory warning must not fail the plan.
+			if response == nil || response.StatusCode != http.StatusNotFound {
+				tflog.Warn(ctx, "Unable to check the autoscaler policy for node-count drift", map[string]interface{}{
+					"region": regionCode, "error": getErrorMessage(response, err)})
+			}
+			continue
+		}
+		data := policy.GetData()
+		if data.GetStatus() == openapiclient.AUTOSCALERPOLICYSTATUSENUM_ACTIVE {
+			affected = append(affected, regionCode)
+		}
+	}
+	if len(affected) > 0 {
+		addAutoscalerDriftWarning(diags, affected)
+	}
 }
 
 func regionInfoByRegion(regions []RegionInfo) map[string]RegionInfo {

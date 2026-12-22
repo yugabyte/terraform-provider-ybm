@@ -898,7 +898,8 @@ var _ resource.ResourceWithModifyPlan = &resourceCluster{}
 
 // ModifyPlan blocks changing ignore_num_nodes_changes while the current YBM node
 // count differs from configured num_nodes. Node counts must be aligned before
-// changing Terraform's node-count management behavior.
+// changing Terraform's node-count management behavior. It also warns about regions that
+// are autoscaled without ignore_num_nodes_changes.
 func (r resourceCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	resp.Plan = req.Plan
 
@@ -906,6 +907,8 @@ func (r resourceCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if req.Plan.Raw.IsNull() {
 		return
 	}
+
+	recordPlannedRegions(ctx, req.Plan, r.p.plannedRegions)
 
 	modifySingleRegionDefaultPlan(ctx, req, resp)
 	if resp.Diagnostics.HasError() {
@@ -934,6 +937,14 @@ func (r resourceCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 		return
 	}
 
+	var accountId, projectId, clusterId types.String
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("account_id"), &accountId)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("project_id"), &projectId)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("cluster_id"), &clusterId)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	stateByRegion := regionInfoByRegion(stateRegions)
 
 	needsLiveNumNodes := false
@@ -952,13 +963,6 @@ func (r resourceCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if needsLiveNumNodes {
 		// Read masks node-count drift while ignore is enabled, so fetch the live
 		// count when disabling ignore.
-		var accountId, projectId, clusterId types.String
-		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("account_id"), &accountId)...)
-		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("project_id"), &projectId)...)
-		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("cluster_id"), &clusterId)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
 		if accountId.IsNull() || accountId.IsUnknown() ||
 			projectId.IsNull() || projectId.IsUnknown() ||
 			clusterId.IsNull() || clusterId.IsUnknown() ||
@@ -986,6 +990,10 @@ func (r resourceCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	}
 
 	addIgnoreNumNodesDriftErrors(&resp.Diagnostics, configRegions, stateRegions, liveNumNodesByRegion)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	warnIfAutoscaledWithoutIgnore(ctx, &resp.Diagnostics, configRegions, accountId, projectId, clusterId, r.p.client)
 }
 
 // modifySingleRegionDefaultPlan keeps the plan in step with createClusterSpec, which forces
@@ -2751,7 +2759,9 @@ func resourceClusterRead(ctx context.Context, clusterId string, backUpSchedules 
 				IsDefault:                  types.BoolValue(info.GetIsDefault()),
 				BackupReplicationGCPTarget: backupReplicationGCPTarget,
 				BackupRegion:               backupRegion,
-				IgnoreNumNodesChanges:      types.BoolValue(false),
+				// Terraform-only setting the API does not return. Null matches a config that leaves it
+				// unset, so an import shows no diff; callers restore a managed value afterwards.
+				IgnoreNumNodesChanges: types.BoolNull(),
 			}
 			clusterRegionInfo[destIndex] = regionInfo
 		}
