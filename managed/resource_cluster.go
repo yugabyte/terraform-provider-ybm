@@ -2424,6 +2424,12 @@ func (r resourceCluster) Read(ctx context.Context, req resource.ReadRequest, res
 
 	priorDatabaseTrack := databaseTrackPriorValue(state.DatabaseTrack)
 	cluster, readOK, message := resourceClusterRead(ctx, state.ClusterID.ValueString(), backUpSchedules, regions, allowListProvided, allowListIDs, true, priorDatabaseTrack, r.p.client)
+	if cluster.DesiredConnectionPoolingState.IsNull() {
+		// The API could not tell the connection pooling state right now: keep the one in state
+		// rather than planning an enable or a disable.
+		tflog.Warn(ctx, "Connection pooling state is unknown, keeping the value in state")
+		cluster.DesiredConnectionPoolingState = state.DesiredConnectionPoolingState
+	}
 	tflog.Debug(ctx, "Cluster Read: Allow List IDs read from API server", map[string]interface{}{
 		"Allow List IDs": cluster.ClusterAllowListIDs})
 	// Fetch the cmkSpec information from State (to get unmasked creds)
@@ -2655,11 +2661,7 @@ func resourceClusterRead(ctx context.Context, clusterId string, backUpSchedules 
 	}
 	cluster.DesiredState = types.StringValue(desiredState)
 
-	if clusterResp.Data.Info.GetIsConnectionPoolingEnabled() {
-		cluster.DesiredConnectionPoolingState = types.StringValue("Enabled")
-	} else {
-		cluster.DesiredConnectionPoolingState = types.StringValue("Disabled")
-	}
+	cluster.DesiredConnectionPoolingState = connectionPoolingStateFromAPI(clusterResp.Data.Info.GetIsConnectionPoolingEnabledOk())
 
 	cluster.ClusterType = types.StringValue(string(*clusterResp.Data.Spec.ClusterInfo.ClusterType))
 	cluster.ClusterTier = types.StringValue(string(clusterResp.Data.Spec.ClusterInfo.ClusterTier))
@@ -3855,4 +3857,17 @@ func typesStringValue(val types.String) string {
 		return ""
 	}
 	return val.ValueString()
+}
+
+// connectionPoolingStateFromAPI maps is_connection_pooling_enabled to the
+// desired_connection_pooling_state value. The API leaves the field unset when it
+// cannot determine the state, which maps to null (unknown), not to "Disabled".
+func connectionPoolingStateFromAPI(enabled *bool, ok bool) types.String {
+	if !ok || enabled == nil {
+		return types.StringNull()
+	}
+	if *enabled {
+		return types.StringValue("Enabled")
+	}
+	return types.StringValue("Disabled")
 }
