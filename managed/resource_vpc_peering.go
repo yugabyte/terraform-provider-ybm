@@ -8,7 +8,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -101,7 +103,9 @@ func (r *resourceVPCPeering) Schema(_ context.Context, _ resource.SchemaRequest,
 					},
 					"cidrs": schema.SetAttribute{
 						Description: "The CIDRs of the VPC in which the application is deployed. Required for AWS, unless cidr is set. At most one on GCP. The order does not matter. " +
-							"A change replaces the VPC peering. While cidrs is set, a CIDR added to the peering outside Terraform also makes the next apply replace the peering: add the CIDR to cidrs instead.",
+							"On AWS, a change updates the VPC peering in place. A CIDR that you remove loses access at once, and its open connections break. On GCP, a change replaces the VPC peering. " +
+							"While cidrs is set, a CIDR added to the peering outside Terraform is removed by the next apply: add the CIDR to cidrs instead. " +
+							"Upgrade the provider before you edit the CIDRs of a peering outside Terraform: an older provider cannot read a peering while its CIDRs are being edited.",
 						ElementType: types.StringType,
 						Computed:    true,
 						Optional:    true,
@@ -114,8 +118,9 @@ func (r *resourceVPCPeering) Schema(_ context.Context, _ resource.SchemaRequest,
 				},
 			},
 			"vpc_peering_state": schema.StringAttribute{
-				Description: "The state of the VPC peering.",
-				Computed:    true,
+				Description:   "The state of the VPC peering.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{vpcPeeringStatePlanModifier{}},
 			},
 		},
 	}
@@ -136,6 +141,25 @@ func (r *resourceVPCPeering) Configure(_ context.Context, req resource.Configure
 type resourceVPCPeering struct {
 	p provider
 }
+
+// The peering states of a CIDR edit.
+const (
+	vpcPeeringStateActive       = string(openapiclient.PEERINGSTATEENUM_ACTIVE)
+	vpcPeeringStateUpdating     = string(openapiclient.PEERINGSTATEENUM_UPDATING)
+	vpcPeeringStateUpdateFailed = string(openapiclient.PEERINGSTATEENUM_UPDATE_FAILED)
+)
+
+var (
+	// vpcPeeringPollInterval is how often the provider reads a peering while it waits for it.
+	// Tests make it shorter.
+	vpcPeeringPollInterval = 10 * time.Second
+	// vpcPeeringEditTimeout is how long the provider waits for a CIDR edit to finish. An edit changes
+	// routes and the firewalls of every cluster that uses the peering.
+	vpcPeeringEditTimeout = 30 * time.Minute
+	// vpcPeeringBusyTimeout is how long the provider retries an edit that the API refuses with 409,
+	// because a cluster that uses the peering is busy.
+	vpcPeeringBusyTimeout = 5 * time.Minute
+)
 
 var _ resource.ResourceWithValidateConfig = &resourceVPCPeering{}
 
@@ -535,18 +559,18 @@ func (m vpcPeeringCIDRPlanModifier) PlanModifyString(ctx context.Context, req pl
 	}
 }
 
-// vpcPeeringCIDRsPlanModifier plans cidrs and replaces the peering when its CIDRs change.
+// vpcPeeringCIDRsPlanModifier plans cidrs, and replaces a GCP peering when its CIDRs change.
 //
-// A change to cidrs replaces the peering until the provider can edit the CIDRs of a peering. The
-// order does not matter. A config that moves from cidr = "X" to cidrs = ["X"] is no change, even
-// against a state that an older provider wrote, which has no cidrs. When cidrs is not configured,
-// it is the configured cidr, or keeps its state.
+// On AWS a change to cidrs updates the peering in place. Only an AWS peering's CIDRs can be edited,
+// so on GCP a change replaces the peering. The order does not matter. A config that moves from
+// cidr = "X" to cidrs = ["X"] is no change, even against a state that an older provider wrote,
+// which has no cidrs. When cidrs is not configured, it is the configured cidr, or keeps its state.
 type vpcPeeringCIDRsPlanModifier struct{}
 
 var _ planmodifier.Set = vpcPeeringCIDRsPlanModifier{}
 
 func (m vpcPeeringCIDRsPlanModifier) Description(_ context.Context) string {
-	return "Replaces the VPC peering when its CIDRs change."
+	return "Updates an AWS VPC peering in place when its CIDRs change, and replaces a GCP one."
 }
 
 func (m vpcPeeringCIDRsPlanModifier) MarkdownDescription(ctx context.Context) string {
@@ -577,9 +601,13 @@ func (m vpcPeeringCIDRsPlanModifier) PlanModifySet(ctx context.Context, req plan
 
 	if !cidrs.IsNull() {
 		configured, ok := knownStrings(ctx, cidrs)
-		// A value not known yet may differ from the state, so it replaces the peering too.
+		// A value not known yet may differ from the state, so it is a change too.
 		if hasState && (!ok || !priorKnown || !slices.Equal(configured, prior)) {
-			resp.RequiresReplace = true
+			var cloud types.String
+			resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("application_vpc_info").AtName("cloud"), &cloud)...)
+			if cloud.ValueString() != "AWS" {
+				resp.RequiresReplace = true
+			}
 		}
 		return
 	}
@@ -611,6 +639,91 @@ func (m vpcPeeringCIDRsPlanModifier) PlanModifySet(ctx context.Context, req plan
 	resp.PlanValue = req.StateValue
 }
 
+// vpcPeeringStatePlanModifier plans ACTIVE for a peering whose last CIDR edit failed. The API then
+// already returns the CIDRs of the failed edit, so the config and the state agree, and without this
+// the next apply would not retry the edit. With it, the plan shows the state change, and Update
+// sends the CIDRs again.
+type vpcPeeringStatePlanModifier struct{}
+
+var _ planmodifier.String = vpcPeeringStatePlanModifier{}
+
+func (m vpcPeeringStatePlanModifier) Description(_ context.Context) string {
+	return "Plans a retry of a failed CIDR edit."
+}
+
+func (m vpcPeeringStatePlanModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m vpcPeeringStatePlanModifier) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.StateValue.ValueString() != vpcPeeringStateUpdateFailed ||
+		vpcPeeringIdentityChanged(req.Plan.Raw, req.State.Raw) {
+		return
+	}
+	resp.PlanValue = types.StringValue(vpcPeeringStateActive)
+}
+
+// waitWhileVPCPeeringUpdating reads the peering until no CIDR edit runs on it, and returns it.
+func waitWhileVPCPeeringUpdating(ctx context.Context, apiClient *openapiclient.APIClient, accountId, projectId, vpcPeeringId string) (VPCPeering, error) {
+	var vpcPeering VPCPeering
+	policy := retry.WithMaxDuration(vpcPeeringEditTimeout, retry.NewConstant(vpcPeeringPollInterval))
+	err := retry.Do(ctx, policy, func(ctx context.Context) error {
+		p, readOK, message := resourceVPCPeeringRead(accountId, projectId, vpcPeeringId, apiClient)
+		if !readOK {
+			return errors.New(message)
+		}
+		vpcPeering = p
+		if p.VPCPeeringState.ValueString() == vpcPeeringStateUpdating {
+			return retry.RetryableError(errors.New("the CIDRs of the VPC peering are still being edited"))
+		}
+		return nil
+	})
+	return vpcPeering, err
+}
+
+// firstCIDRFirst returns the sorted CIDRs with the planned cidr moved to the front. The API returns
+// the first CIDR it gets as cidr, so the peering then has the planned cidr. The plan keeps the cidr
+// of the state when the CIDRs do not change, as when a failed edit is retried, and that cidr need
+// not be the smallest CIDR.
+func firstCIDRFirst(sorted []string, cidr types.String) []string {
+	i := slices.Index(sorted, cidr.ValueString())
+	if cidr.IsNull() || cidr.IsUnknown() || i <= 0 {
+		return sorted
+	}
+	return append([]string{sorted[i]}, slices.Delete(slices.Clone(sorted), i, i+1)...)
+}
+
+// editVPCPeeringCIDRs asks the API to set the CIDRs of the peering. It retries while a cluster
+// that uses the peering is busy. The returned error is for the user.
+func editVPCPeeringCIDRs(ctx context.Context, apiClient *openapiclient.APIClient, accountId, projectId, vpcPeeringId string, cidrs []string) error {
+	spec := openapiclient.NewEditVpcPeeringSpec(*openapiclient.NewEditCustomerVpcSpec(cidrs))
+	policy := retry.WithMaxDuration(vpcPeeringBusyTimeout, retry.NewConstant(vpcPeeringPollInterval))
+	return retry.Do(ctx, policy, func(ctx context.Context) error {
+		_, response, err := apiClient.NetworkApi.EditVpcPeering(ctx, accountId, projectId, vpcPeeringId).EditVpcPeeringSpec(*spec).Execute()
+		if err == nil {
+			return nil
+		}
+		status := 0
+		if response != nil {
+			status = response.StatusCode
+		}
+		var apiErr openapiclient.GenericOpenAPIError
+		switch {
+		case status == http.StatusConflict:
+			return retry.RetryableError(errors.New(getErrorMessage(response, err)))
+		case status == http.StatusBadRequest && errors.As(err, &apiErr) && strings.Contains(string(apiErr.Body()), "already has these CIDRs"):
+			// An earlier request, or someone else, set these CIDRs.
+			return nil
+		case status == http.StatusNotFound:
+			// The peering was read just before, so the edit API is not enabled for the account.
+			return errors.New("Editing the CIDRs of a VPC peering is not enabled for this account. " +
+				"To change the CIDRs, replace the peering: run terraform apply with -replace and the address of this resource.\n\n" +
+				getErrorMessage(response, err))
+		}
+		return errors.New(getErrorMessage(response, err))
+	})
+}
+
 // Read vpc peering
 func (r resourceVPCPeering) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state VPCPeering
@@ -622,6 +735,11 @@ func (r resourceVPCPeering) Read(ctx context.Context, req resource.ReadRequest, 
 		return
 	}
 
+	if vpc.VPCPeeringState.ValueString() == vpcPeeringStateUpdateFailed {
+		resp.Diagnostics.AddWarning("The last CIDR edit of the VPC peering failed",
+			fmt.Sprintf("The last edit of the CIDRs of VPC peering %s failed. The next apply retries it.", vpc.Name.ValueString()))
+	}
+
 	diags := resp.State.Set(ctx, &vpc)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -631,12 +749,16 @@ func (r resourceVPCPeering) Read(ctx context.Context, req resource.ReadRequest, 
 
 // Update vpc peering
 //
-// Every change to a VPC peering replaces it, so an update fails, with one exception: a config that
-// moves from cidr = "X" to cidrs = ["X"] against a state that an older provider wrote. The update
-// then only records in the state the CIDRs the peering already has.
+// Only the CIDRs of a peering change in place: any other change replaces it. The update edits the
+// CIDRs and waits for the edit to finish. It edits them again after a failed edit, and does not
+// edit them when the peering already has them, as when a config moves from cidr = "X" to
+// cidrs = ["X"] against a state that an older provider wrote.
+//
+// When the edit fails, the update fails and keeps the state it had. The next refresh then reads the
+// peering as UPDATE_FAILED, and the next plan retries the edit.
 func (r resourceVPCPeering) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	if vpcPeeringIdentityChanged(req.Plan.Raw, req.State.Raw) {
-		resp.Diagnostics.AddError("Unable to update VPC peering.", "Updating a VPC peering is not currently supported.")
+		resp.Diagnostics.AddError("Unable to update VPC peering.", "Only the CIDRs of a VPC peering can change in place. A change to any other attribute replaces the peering.")
 		return
 	}
 	var plan, state VPCPeering
@@ -645,23 +767,48 @@ func (r resourceVPCPeering) Update(ctx context.Context, req resource.UpdateReque
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	accountId := state.AccountID.ValueString()
+	projectId := state.ProjectID.ValueString()
+	vpcPeeringId := state.VPCPeeringID.ValueString()
+	apiClient := r.p.client
 
-	vpcPeering, readOK, message := resourceVPCPeeringRead(state.AccountID.ValueString(), state.ProjectID.ValueString(), state.VPCPeeringID.ValueString(), r.p.client)
-	if !readOK {
-		resp.Diagnostics.AddError("Unable to read the state of the VPC peering", message)
+	// An edit made outside Terraform may still run.
+	current, err := waitWhileVPCPeeringUpdating(ctx, apiClient, accountId, projectId, vpcPeeringId)
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to read the state of the VPC peering", err.Error())
 		return
 	}
 
 	planned, plannedKnown := knownStrings(ctx, plan.ApplicationVPCInfo.CIDRs)
-	actual, _ := knownStrings(ctx, vpcPeering.ApplicationVPCInfo.CIDRs)
-	if plannedKnown && !slices.Equal(planned, actual) {
-		resp.Diagnostics.AddError("Unable to update VPC peering.",
-			"Updating a VPC peering is not currently supported. The peering has the CIDRs "+fmt.Sprint(actual)+
-				", not "+fmt.Sprint(planned)+". Refresh the state and plan again.")
+	if !plannedKnown {
+		resp.Diagnostics.AddError("Unable to update VPC peering.", "The CIDRs of the VPC peering are not known.")
 		return
 	}
+	actual, _ := knownStrings(ctx, current.ApplicationVPCInfo.CIDRs)
+	if !slices.Equal(planned, actual) || current.VPCPeeringState.ValueString() == vpcPeeringStateUpdateFailed {
+		if current.ApplicationVPCInfo.Cloud.ValueString() != "AWS" {
+			resp.Diagnostics.AddError("Unable to update VPC peering.", "Only the CIDRs of an AWS VPC peering can be edited.")
+			return
+		}
+		if err := editVPCPeeringCIDRs(ctx, apiClient, accountId, projectId, vpcPeeringId, firstCIDRFirst(planned, plan.ApplicationVPCInfo.CIDR)); err != nil {
+			resp.Diagnostics.AddError("Unable to edit the CIDRs of the VPC peering", err.Error())
+			return
+		}
+		current, err = waitWhileVPCPeeringUpdating(ctx, apiClient, accountId, projectId, vpcPeeringId)
+		if err != nil {
+			resp.Diagnostics.AddError("Unable to edit the CIDRs of the VPC peering",
+				"The edit did not finish in time. It may still be running: run terraform apply again once it finishes.\n\n"+err.Error())
+			return
+		}
+		if current.VPCPeeringState.ValueString() != vpcPeeringStateActive {
+			resp.Diagnostics.AddError("Unable to edit the CIDRs of the VPC peering",
+				fmt.Sprintf("The edit of the CIDRs of VPC peering %s failed, and the peering is in state %s. "+
+					"Run terraform apply again to retry the edit, or contact support.", current.Name.ValueString(), current.VPCPeeringState.ValueString()))
+			return
+		}
+	}
 
-	resp.Diagnostics.Append(resp.State.Set(ctx, &vpcPeering)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &current)...)
 }
 
 // Delete vpc peering
@@ -673,6 +820,10 @@ func (r resourceVPCPeering) Delete(ctx context.Context, req resource.DeleteReque
 	vpcPeeringId := state.VPCPeeringID.ValueString()
 
 	apiClient := r.p.client
+
+	// The API refuses to delete a peering while its CIDRs are being edited. A read error is left to
+	// the delete to report.
+	_, _ = waitWhileVPCPeeringUpdating(ctx, apiClient, accountId, projectId, vpcPeeringId)
 
 	response, err := apiClient.NetworkApi.DeleteVpcPeering(ctx, accountId, projectId, vpcPeeringId).Execute()
 	if err != nil {

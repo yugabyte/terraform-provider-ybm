@@ -213,6 +213,36 @@ func (mr *MockNetworkApiMockRecorder) DeleteVpcPeeringExecute(arg0 interface{}) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteVpcPeeringExecute", reflect.TypeOf((*MockNetworkApi)(nil).DeleteVpcPeeringExecute), arg0)
 }
 
+// EditVpcPeering mocks base method.
+func (m *MockNetworkApi) EditVpcPeering(arg0 context.Context, arg1, arg2, arg3 string) openapi.ApiEditVpcPeeringRequest {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EditVpcPeering", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(openapi.ApiEditVpcPeeringRequest)
+	return ret0
+}
+
+// EditVpcPeering indicates an expected call of EditVpcPeering.
+func (mr *MockNetworkApiMockRecorder) EditVpcPeering(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EditVpcPeering", reflect.TypeOf((*MockNetworkApi)(nil).EditVpcPeering), arg0, arg1, arg2, arg3)
+}
+
+// EditVpcPeeringExecute mocks base method.
+func (m *MockNetworkApi) EditVpcPeeringExecute(arg0 openapi.ApiEditVpcPeeringRequest) (openapi.VpcPeeringResponse, *http.Response, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EditVpcPeeringExecute", arg0)
+	ret0, _ := ret[0].(openapi.VpcPeeringResponse)
+	ret1, _ := ret[1].(*http.Response)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// EditVpcPeeringExecute indicates an expected call of EditVpcPeeringExecute.
+func (mr *MockNetworkApiMockRecorder) EditVpcPeeringExecute(arg0 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EditVpcPeeringExecute", reflect.TypeOf((*MockNetworkApi)(nil).EditVpcPeeringExecute), arg0)
+}
+
 // GetNetworkAllowList mocks base method.
 func (m *MockNetworkApi) GetNetworkAllowList(arg0 context.Context, arg1, arg2, arg3 string) openapi.ApiGetNetworkAllowListRequest {
 	m.ctrl.T.Helper()
@@ -301,6 +331,36 @@ func (m *MockNetworkApi) GetVpcPeeringExecute(arg0 openapi.ApiGetVpcPeeringReque
 func (mr *MockNetworkApiMockRecorder) GetVpcPeeringExecute(arg0 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetVpcPeeringExecute", reflect.TypeOf((*MockNetworkApi)(nil).GetVpcPeeringExecute), arg0)
+}
+
+// ListAwsVpcZoneIds mocks base method.
+func (m *MockNetworkApi) ListAwsVpcZoneIds(arg0 context.Context, arg1, arg2, arg3 string) openapi.ApiListAwsVpcZoneIdsRequest {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListAwsVpcZoneIds", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(openapi.ApiListAwsVpcZoneIdsRequest)
+	return ret0
+}
+
+// ListAwsVpcZoneIds indicates an expected call of ListAwsVpcZoneIds.
+func (mr *MockNetworkApiMockRecorder) ListAwsVpcZoneIds(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListAwsVpcZoneIds", reflect.TypeOf((*MockNetworkApi)(nil).ListAwsVpcZoneIds), arg0, arg1, arg2, arg3)
+}
+
+// ListAwsVpcZoneIdsExecute mocks base method.
+func (m *MockNetworkApi) ListAwsVpcZoneIdsExecute(arg0 openapi.ApiListAwsVpcZoneIdsRequest) (openapi.AwsVpcZoneIdsResponse, *http.Response, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListAwsVpcZoneIdsExecute", arg0)
+	ret0, _ := ret[0].(openapi.AwsVpcZoneIdsResponse)
+	ret1, _ := ret[1].(*http.Response)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// ListAwsVpcZoneIdsExecute indicates an expected call of ListAwsVpcZoneIdsExecute.
+func (mr *MockNetworkApiMockRecorder) ListAwsVpcZoneIdsExecute(arg0 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListAwsVpcZoneIdsExecute", reflect.TypeOf((*MockNetworkApi)(nil).ListAwsVpcZoneIdsExecute), arg0)
 }
 
 // ListNetworkAllowLists mocks base method.

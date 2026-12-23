@@ -175,6 +175,8 @@ github.com/vmihailenco/tagparser/v2 v2.0.0 h1:y09buUbR+b5aycVFQs/g70pqKVZNBmxwAh
 github.com/vmihailenco/tagparser/v2 v2.0.0/go.mod h1:Wri+At7QHww0WTrCBeu4J6bNtoV6mEfg5OIWRZA9qds=
 github.com/yugabyte/yugabytedb-managed-go-client-internal v0.0.0-20261218172605-786b40b93453 h1:X2imp+UsRmOJvlBPntmuBkEslo6SW2CkRD4LJ7Ivi6A=
 github.com/yugabyte/yugabytedb-managed-go-client-internal v0.0.0-20261218172605-786b40b93453/go.mod h1:5vW0xIzIZw+1djkiWKx0qqNmqbRBSf4mjc4qw8lIMik=
+github.com/yugabyte/yugabytedb-managed-go-client-internal v0.0.0-20261222070227-36a38e75b3a8 h1:h1enfYmdd119mVk3s7zM8/zRnEcnw1uuLzNn57Pz5Ck=
+github.com/yugabyte/yugabytedb-managed-go-client-internal v0.0.0-20261222070227-36a38e75b3a8/go.mod h1:5vW0xIzIZw+1djkiWKx0qqNmqbRBSf4mjc4qw8lIMik=
 github.com/yuin/goldmark v1.1.25/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
 github.com/yuin/goldmark v1.1.27/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
 github.com/yuin/goldmark v1.1.32/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=

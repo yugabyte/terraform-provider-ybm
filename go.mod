@@ -8,7 +8,7 @@ require (
 	github.com/hashicorp/terraform-plugin-framework-validators v0.19.0
 	github.com/hashicorp/terraform-plugin-log v0.10.0
 	github.com/sethvargo/go-retry v0.2.3
-	github.com/yugabyte/yugabytedb-managed-go-client-internal v0.0.0-20261218172605-786b40b93453
+	github.com/yugabyte/yugabytedb-managed-go-client-internal v0.0.0-20261222070227-36a38e75b3a8
 )
 
 require (
