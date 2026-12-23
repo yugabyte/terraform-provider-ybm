@@ -13,4 +13,20 @@ description: |-
 
 {{ tffile "examples/resources/ybm_vpc_peering/resource.tf" }}
 
+## Move from cidr to cidrs
+
+`cidr` is deprecated. To move a peering to `cidrs` without replacing it:
+
+1. Run `terraform apply -refresh-only`, then `terraform state show` with the address of the peering, and find the CIDRs that it has in `application_vpc_info.cidrs`. It can have more than the one in `cidr`, if CIDRs were added outside Terraform.
+2. Replace `cidr = "..."` with `cidrs = [...]`, and list every CIDR that the peering has.
+3. Run `terraform plan`. It shows no change.
+
+If `cidrs` leaves out a CIDR that the peering has, the next apply removes that CIDR from the peering, and the CIDR loses access at once.
+
+## Edit the CIDRs
+
+On AWS, a change to `cidrs` edits the peering in place. The apply waits until the edit finishes. If the edit fails, the apply fails, and the next apply retries it. An edit needs the multiple CIDRs feature on your account: without it, the apply fails, and you can change the CIDRs only by replacing the peering with `terraform apply -replace`.
+
+Upgrade the provider before you edit the CIDRs of a peering outside Terraform, in the UI or with the API. An older provider cannot read a peering while its CIDRs are being edited, or after an edit fails.
+
 {{ .SchemaMarkdown | trimspace }}
