@@ -648,7 +648,15 @@ func newTfHarness(t *testing.T) *tfHarness {
 	fastByocConflictRetries(t)
 
 	fake := newFakeYcp()
-	server := httptest.NewServer(fake)
+	h := newTfHarnessFor(t, fake)
+	h.fake = fake
+	return h
+}
+
+// newTfHarnessFor returns a harness whose provider uses the API that handler serves.
+func newTfHarnessFor(t *testing.T, handler http.Handler) *tfHarness {
+	t.Helper()
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	u, _ := url.Parse(server.URL)
 
@@ -664,7 +672,7 @@ func newTfHarness(t *testing.T) *tfHarness {
 	if err != nil || hasErrors(resp.Diagnostics) {
 		t.Fatalf("configure: %v %v", err, resp.Diagnostics)
 	}
-	return &tfHarness{t: t, srv: srv, fake: fake, host: u.Host}
+	return &tfHarness{t: t, srv: srv, host: u.Host}
 }
 
 // client returns an API client of the fake YCP, for calling the provider's functions directly.
@@ -795,6 +803,48 @@ type tfPlanResult struct {
 	diags           []*tfprotov6.Diagnostic
 }
 
+// proposeAttrs returns the configured object with each null computed attribute taken from the
+// prior one, also inside nested objects and, by index, inside the objects of nested lists.
+func proposeAttrs(attrs []*tfprotov6.SchemaAttribute, prior, config tftypes.Value) tftypes.Value {
+	if config.IsNull() || !config.IsKnown() || prior.IsNull() || !prior.IsKnown() {
+		return config
+	}
+	var priorAttrs, cfgAttrs map[string]tftypes.Value
+	_ = prior.As(&priorAttrs)
+	_ = config.As(&cfgAttrs)
+	// As returns the object's own map, which the configuration still holds.
+	merged := map[string]tftypes.Value{}
+	for k, v := range cfgAttrs {
+		merged[k] = v
+	}
+	for _, a := range attrs {
+		v, p := cfgAttrs[a.Name], priorAttrs[a.Name]
+		if v.IsNull() {
+			if a.Computed {
+				merged[a.Name] = p
+			}
+			continue
+		}
+		if a.NestedType == nil {
+			continue
+		}
+		switch {
+		case v.Type().Is(tftypes.Object{}):
+			merged[a.Name] = proposeAttrs(a.NestedType.Attributes, p, v)
+		case v.Type().Is(tftypes.List{}) && v.IsKnown() && !p.IsNull() && p.IsKnown():
+			var items, priorItems []tftypes.Value
+			_ = v.As(&items)
+			_ = p.As(&priorItems)
+			proposed := append([]tftypes.Value{}, items...)
+			for i := 0; i < len(items) && i < len(priorItems); i++ {
+				proposed[i] = proposeAttrs(a.NestedType.Attributes, priorItems[i], items[i])
+			}
+			merged[a.Name] = tftypes.NewValue(v.Type(), proposed)
+		}
+	}
+	return tftypes.NewValue(config.Type(), merged)
+}
+
 // plan mirrors Terraform core: the proposed state is the config with each null computed attribute
 // taken from the prior state.
 func (h *tfHarness) plan(name string, prior tftypes.Value, config map[string]interface{}) tfPlanResult {
@@ -803,41 +853,7 @@ func (h *tfHarness) plan(name string, prior tftypes.Value, config map[string]int
 	cfg := tfObject(h.t, typ, config)
 	proposed := cfg
 	if !prior.IsNull() {
-		var priorAttrs, cfgAttrs map[string]tftypes.Value
-		_ = prior.As(&priorAttrs)
-		_ = cfg.As(&cfgAttrs)
-		computed := map[string]bool{}
-		nestedTypes := map[string]*tfprotov6.SchemaObject{}
-		for _, a := range h.schema(name).Block.Attributes {
-			computed[a.Name] = a.Computed
-			nestedTypes[a.Name] = a.NestedType
-		}
-		merged := map[string]tftypes.Value{}
-		for k, v := range cfgAttrs {
-			if v.IsNull() && computed[k] {
-				merged[k] = priorAttrs[k]
-				continue
-			}
-			// In a configured nested object too, a null computed attribute is the prior one.
-			if nt := nestedTypes[k]; nt != nil && v.Type().Is(tftypes.Object{}) && !v.IsNull() && priorAttrs[k].IsKnown() && !priorAttrs[k].IsNull() {
-				var configured, priorInner map[string]tftypes.Value
-				_ = v.As(&configured)
-				_ = priorAttrs[k].As(&priorInner)
-				// As returns the object's own map, which the configuration still holds.
-				inner := map[string]tftypes.Value{}
-				for name, value := range configured {
-					inner[name] = value
-				}
-				for _, a := range nt.Attributes {
-					if inner[a.Name].IsNull() && a.Computed {
-						inner[a.Name] = priorInner[a.Name]
-					}
-				}
-				v = tftypes.NewValue(v.Type(), inner)
-			}
-			merged[k] = v
-		}
-		proposed = tftypes.NewValue(typ, merged)
+		proposed = proposeAttrs(h.schema(name).Block.Attributes, prior, cfg)
 	}
 	// Terraform validates the configuration before it plans.
 	validated, err := h.srv.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{TypeName: name, Config: dynamic(h.t, typ, cfg)})
@@ -920,7 +936,25 @@ func (h *tfHarness) requireConsistentValue(name, at string, planned, state tftyp
 		}
 		return
 	}
-	if !planned.IsKnown() || planned.IsNull() || !planned.Type().Is(tftypes.Object{}) {
+	if !planned.IsKnown() || planned.IsNull() {
+		return
+	}
+	if planned.Type().Is(tftypes.List{}) {
+		var plannedItems, stateItems []tftypes.Value
+		_ = planned.As(&plannedItems)
+		if !state.IsNull() && state.IsKnown() {
+			_ = state.As(&stateItems)
+		}
+		if len(plannedItems) != len(stateItems) {
+			h.t.Errorf("%s: inconsistent result after apply: %s was planned with %d items but has %d", name, at, len(plannedItems), len(stateItems))
+			return
+		}
+		for i := range plannedItems {
+			h.requireConsistentValue(name, fmt.Sprintf("%s[%d]", at, i), plannedItems[i], stateItems[i])
+		}
+		return
+	}
+	if !planned.Type().Is(tftypes.Object{}) {
 		return
 	}
 	var plannedAttrs, stateAttrs map[string]tftypes.Value

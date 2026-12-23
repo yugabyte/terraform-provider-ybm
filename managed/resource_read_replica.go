@@ -17,8 +17,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -51,16 +49,15 @@ func (r *resourceReadReplicas) Schema(_ context.Context, _ resource.SchemaReques
 			"read_replicas_info": schema.ListNestedAttribute{
 				Required:    true,
 				Description: "Information about multiple read replicas.",
+				// The computed attributes have no UseNonNullStateForUnknown: it takes the prior value at the
+				// same list index, which may be another region's. See planReadReplicasByRegion.
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"cloud_type": schema.StringAttribute{
-							Description: "The cloud provider where the read replica is deployed: AWS, AZURE or GCP. Default GCP.",
+							Description: "The cloud provider where the read replica is deployed: AWS, AZURE or GCP. Defaults to the cloud of the primary cluster.",
 							Optional:    true,
 							Computed:    true,
 							Validators:  []validator.String{stringvalidator.OneOf("AWS", "GCP", "AZURE")},
-							PlanModifiers: []planmodifier.String{
-								stringplanmodifier.UseNonNullStateForUnknown(),
-							},
 						},
 						"num_nodes": schema.Int64Attribute{
 							Description: "The number of nodes of the read replica.",
@@ -81,9 +78,6 @@ func (r *resourceReadReplicas) Schema(_ context.Context, _ resource.SchemaReques
 							Validators: []validator.String{
 								stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("vpc_name")),
 							},
-							PlanModifiers: []planmodifier.String{
-								stringplanmodifier.UseNonNullStateForUnknown(),
-							},
 						},
 						"vpc_name": schema.StringAttribute{
 							Description: "The name of the VPC where the read replica is deployed.",
@@ -94,17 +88,11 @@ func (r *resourceReadReplicas) Schema(_ context.Context, _ resource.SchemaReques
 									path.MatchRelative().AtParent().AtName("vpc_id"),
 								),
 							},
-							PlanModifiers: []planmodifier.String{
-								stringplanmodifier.UseNonNullStateForUnknown(),
-							},
 						},
 						"multi_zone": schema.BoolAttribute{
 							Description: "Set whether to spread the nodes in this region across zones. Defaults to true.",
 							Optional:    true,
 							Computed:    true,
-							PlanModifiers: []planmodifier.Bool{
-								boolplanmodifier.UseNonNullStateForUnknown(),
-							},
 						},
 						"node_config": schema.SingleNestedAttribute{
 							Required:    true,
@@ -119,18 +107,12 @@ func (r *resourceReadReplicas) Schema(_ context.Context, _ resource.SchemaReques
 								"disk_iops": schema.Int64Attribute{
 									Optional: true,
 									Computed: true,
-									PlanModifiers: []planmodifier.Int64{
-										int64planmodifier.UseNonNullStateForUnknown(),
-									},
 								},
 							},
 						},
 						"endpoint": schema.StringAttribute{
 							Description: "The endpoint of the read replica. Created automatically when a read replica is created.",
 							Computed:    true,
-							PlanModifiers: []planmodifier.String{
-								stringplanmodifier.UseNonNullStateForUnknown(),
-							},
 						},
 					},
 				},
@@ -159,15 +141,33 @@ type resourceReadReplicas struct {
 	p provider
 }
 
+var _ resource.ResourceWithModifyPlan = &resourceReadReplicas{}
+
+func (r *resourceReadReplicas) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	planReadReplicasByRegion(ctx, req, resp)
+}
+
 func createReadReplicasSpec(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, projectId string, plan ReadReplicas) (readReplicasSpec []openapiclient.ReadReplicaSpec, readReplicaSpecOK bool, errorMessage string) {
 
 	readReplicasInfo := plan.ReadReplicasInfo
 	// Default tier "PAID" used for read replica. Tier is used to get memory from cpu cores using instance types.
 	tier := "PAID"
 
+	// The cloud of the primary cluster, looked up when a read replica does not configure one.
+	primaryCloud := ""
+
 	for _, readReplica := range readReplicasInfo {
 
 		cloud := readReplica.CloudType.ValueString()
+		if cloud == "" {
+			if primaryCloud == "" {
+				var message string
+				if primaryCloud, message = getClusterCloud(ctx, accountId, projectId, plan.PrimaryClusterID.ValueString(), apiClient); message != "" {
+					return nil, false, message
+				}
+			}
+			cloud = primaryCloud
+		}
 		region := readReplica.Region.ValueString()
 		numCores := int32(readReplica.NodeConfig.NumCores.ValueInt64())
 		memoryMb, memoryOK, message := getMemoryFromInstanceType(ctx, apiClient, accountId, cloud, tier, region, numCores)
@@ -212,6 +212,19 @@ func createReadReplicasSpec(ctx context.Context, apiClient *openapiclient.APICli
 
 	}
 	return readReplicasSpec, true, ""
+}
+
+// getClusterCloud returns the cloud of a cluster, or an error message.
+func getClusterCloud(ctx context.Context, accountId string, projectId string, clusterId string, apiClient *openapiclient.APIClient) (cloud string, errorMessage string) {
+	clusterResp, response, err := apiClient.ClusterApi.GetCluster(ctx, accountId, projectId, clusterId).Execute()
+	if err != nil {
+		return "", "unable to read the cloud of the primary cluster: " + getErrorMessage(response, err)
+	}
+	regions := clusterResp.Data.Spec.GetClusterRegionInfo()
+	if len(regions) == 0 {
+		return "", "unable to read the cloud of the primary cluster: it has no regions"
+	}
+	return string(regions[0].PlacementInfo.CloudInfo.GetCode()), ""
 }
 
 func getReadReplicasPlan(ctx context.Context, plan tfsdk.Plan, readReplicas *ReadReplicas) diag.Diagnostics {
@@ -388,8 +401,13 @@ func resourceReadReplicasRead(ctx context.Context, clusterId string, apiClient *
 	readReplicas.ProjectID = types.StringValue(projectId)
 	readReplicas.PrimaryClusterID = types.StringValue(clusterId)
 
-	endpointsPtr, getEndpointsOk := listReadReplicasResp.Data.Info.GetEndpointsOk()
-	endpoints := *endpointsPtr
+	// A region can have several endpoints, so they do not line up with the regions by index.
+	endpointByRegion := map[string]string{}
+	for _, endpoint := range listReadReplicasResp.Data.Info.GetEndpoints() {
+		if _, ok := endpointByRegion[endpoint.GetRegion()]; !ok {
+			endpointByRegion[endpoint.GetRegion()] = endpoint.GetHost()
+		}
+	}
 
 	// Preserve the order of items in the array since order mismatch is treated as state mismatch
 	regionIndexMap := map[string]int{}
@@ -404,7 +422,6 @@ func resourceReadReplicasRead(ctx context.Context, clusterId string, apiClient *
 
 		readReplicaInfo := ReadReplicaInfo{
 			NodeConfig: NodeConfig{NumCores: types.Int64Value(0), DiskSizeGb: types.Int64Value(0), DiskIops: types.Int64Value(0)},
-			Endpoint:   types.StringValue(""),
 		}
 		readReplicaInfo.CloudType = types.StringValue(string(readReplicaSpec.PlacementInfo.CloudInfo.GetCode()))
 		readReplicaInfo.NumNodes = types.Int64Value(int64(readReplicaSpec.PlacementInfo.GetNumNodes()))
@@ -435,9 +452,7 @@ func resourceReadReplicasRead(ctx context.Context, clusterId string, apiClient *
 			}
 		}
 
-		if getEndpointsOk {
-			readReplicaInfo.Endpoint = types.StringValue(endpoints[localIndex].GetHost())
-		}
+		readReplicaInfo.Endpoint = types.StringValue(endpointByRegion[readReplicaInfo.Region.ValueString()])
 
 		destIndex := getClusterRegionIndex(readReplicaInfo.Region.ValueString(), regionIndexMap, localIndex)
 		readReplicasInfo[destIndex] = readReplicaInfo
