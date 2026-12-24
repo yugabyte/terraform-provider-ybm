@@ -8,19 +8,47 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+	"regexp"
 	"sort"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	retry "github.com/sethvargo/go-retry"
+	"github.com/yugabyte/terraform-provider-ybm/managed/fflags"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
+)
+
+// awsZoneIDPattern is the API's pattern for an AWS availability zone ID, such as use1-az1.
+var awsZoneIDPattern = regexp.MustCompile(`^[a-z0-9]+-az[0-9]+$`)
+
+// vpcZoneAttrTypes are the attributes of one of a VPC region's zones.
+var vpcZoneAttrTypes = map[string]attr.Type{
+	"zone_id":   types.StringType,
+	"zone_name": types.StringType,
+}
+
+const (
+	vpcZoneIDsDescription = "AWS only. Availability zone IDs (for example use1-az1) in which to create the VPC's subnets, in this order. " +
+		"Each must be one of the region's YugabyteDB Aeon zones. When omitted, YugabyteDB Aeon chooses the zones, " +
+		"and an existing VPC's zone IDs are read from it."
+	vpcZoneIDsReadDescription = "AWS only. The availability zone IDs the VPC's subnets were created in, in the order they were given. " +
+		"Null when YugabyteDB Aeon chose the zones."
+	vpcZonesDescription = "AWS only. The availability zones chosen for this VPC, as the zone ID and the zone name in " +
+		"YugabyteDB Aeon's AWS account. Null when YugabyteDB Aeon chose the zones."
+	vpcZoneIDDescription   = "The availability zone ID, for example use1-az1."
+	vpcZoneNameDescription = "The availability zone name in YugabyteDB Aeon's AWS account, for example us-east-1b."
 )
 
 func (r *resourceVPC) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
@@ -69,10 +97,81 @@ func (r *resourceVPC) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 							Computed: true,
 							Optional: true,
 						},
+						"zone_ids": schema.ListAttribute{
+							Description: vpcZoneIDsDescription,
+							ElementType: types.StringType,
+							Optional:    true,
+							// Left out, they are the zones the server chose, so a VPC created with zone IDs
+							// elsewhere, for example with the CLI, plans no change that Update cannot make.
+							Computed:      true,
+							PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
+							Validators: []validator.List{
+								// The API rejects an empty list too, but only with a generic size message.
+								listvalidator.SizeAtLeast(1),
+								listvalidator.ValueStringsAre(stringvalidator.RegexMatches(awsZoneIDPattern,
+									"must be an availability zone ID such as use1-az1, not a zone name such as us-east-1a; "+
+										"see the ybm_vpc_zone_ids data source")),
+							},
+						},
+						"zones": schema.ListNestedAttribute{
+							Description: vpcZonesDescription,
+							Computed:    true,
+							NestedObject: schema.NestedAttributeObject{
+								Attributes: map[string]schema.Attribute{
+									"zone_id": schema.StringAttribute{
+										Description: vpcZoneIDDescription,
+										Computed:    true,
+									},
+									"zone_name": schema.StringAttribute{
+										Description: vpcZoneNameDescription,
+										Computed:    true,
+									},
+								},
+							},
+						},
 					},
 				},
 			},
 		},
+	}
+}
+
+var _ resource.ResourceWithValidateConfig = &resourceVPC{}
+
+// ValidateConfig refuses zone_ids while the AWS_VPC_ZONE_IDS feature flag is off, and for a cloud
+// other than AWS. The server checks which zones may be chosen and how many.
+func (r resourceVPC) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cloud types.String
+	var regions types.List
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("cloud"), &cloud)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("region_cidr_info"), &regions)...)
+	if resp.Diagnostics.HasError() || regions.IsNull() || regions.IsUnknown() {
+		return
+	}
+	for i, element := range regions.Elements() {
+		// A region can be wholly unknown here, for example when it comes from a for expression.
+		region, ok := element.(types.Object)
+		if !ok || region.IsNull() || region.IsUnknown() {
+			continue
+		}
+		var info VPCRegionInfo
+		resp.Diagnostics.Append(region.As(ctx, &info, basetypes.ObjectAsOptions{})...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if info.ZoneIDs.IsNull() {
+			continue
+		}
+		at := path.Root("region_cidr_info").AtListIndex(i).AtName("zone_ids")
+		if !fflags.IsFeatureFlagEnabled(fflags.AwsVpcZoneIds) {
+			resp.Diagnostics.AddAttributeError(at, "AWS VPC zone IDs feature disabled",
+				"The 'zone_ids' field is set in region_cidr_info, but the AWS_VPC_ZONE_IDS feature flag is disabled. "+
+					"Set YBM_FF_AWS_VPC_ZONE_IDS=true to enable it.")
+			continue
+		}
+		if !cloud.IsNull() && !cloud.IsUnknown() && cloud.ValueString() != "AWS" {
+			resp.Diagnostics.AddAttributeError(at, "Zone IDs not supported", "zone_ids is supported only for AWS VPCs.")
+		}
 	}
 }
 
@@ -208,6 +307,15 @@ func (r resourceVPC) Create(ctx context.Context, req resource.CreateRequest, res
 			if cloud != "AZURE" {
 				spec.SetCidr(cidr)
 			}
+			if !info.ZoneIDs.IsNull() && !info.ZoneIDs.IsUnknown() {
+				var zoneIds []string
+				resp.Diagnostics.Append(info.ZoneIDs.ElementsAs(ctx, &zoneIds, false)...)
+				if resp.Diagnostics.HasError() {
+					return
+				}
+				// In the order given: the server keeps it.
+				spec.SetZoneIds(zoneIds)
+			}
 			vpcRegionSpec = append(vpcRegionSpec, spec)
 		}
 		// Ensure distinct regions are specified in the region CIDR info
@@ -268,11 +376,9 @@ func (r resourceVPC) Create(ctx context.Context, req resource.CreateRequest, res
 		vpc.RegionCIDRInfo = nil
 	}
 
-	// We want to keep the order,  so if there are the same we use the one in the state
-	if isEqual(vpc.RegionCIDRInfo, plan.RegionCIDRInfo) {
-		if cloud != "AZURE" {
-			vpc.RegionCIDRInfo = plan.RegionCIDRInfo
-		}
+	// Keep the configured order of the regions, which the API returns sorted.
+	if cloud != "AZURE" {
+		vpc.RegionCIDRInfo = keepRegionOrder(vpc.RegionCIDRInfo, plan.RegionCIDRInfo)
 	}
 	diags := resp.State.Set(ctx, &vpc)
 	resp.Diagnostics.Append(diags...)
@@ -320,19 +426,7 @@ func resourceVPCRead(vpcId string, apiClient *openapiclient.APIClient) (vpc VPC,
 	} else {
 		vpc.GlobalCIDR = types.StringNull()
 		if v, ok := vpcResp.Data.Spec.GetRegionSpecsOk(); ok {
-			regionInfo := make([]VPCRegionInfo, len(*v))
-			for index, info := range *v {
-				region := info.GetRegion()
-				cidr := info.GetCidr()
-				regionInfo[index] = VPCRegionInfo{
-					Region: types.StringValue(region),
-					CIDR:   types.StringValue(cidr),
-				}
-			}
-			sort.Slice(regionInfo, func(i, j int) bool {
-				return string(regionInfo[i].Region.ValueString()) < string(regionInfo[j].Region.ValueString())
-			})
-			vpc.RegionCIDRInfo = regionInfo
+			vpc.RegionCIDRInfo = vpcRegionInfosFromSpecs(*v)
 		}
 
 	}
@@ -350,10 +444,8 @@ func (r resourceVPC) Read(ctx context.Context, req resource.ReadRequest, resp *r
 		resp.Diagnostics.AddError("Unable to read the state of the VPC", message)
 		return
 	}
-	// We want to keep the order,  so if there are the same we use the one in the state
-	if isEqual(vpc.RegionCIDRInfo, state.RegionCIDRInfo) {
-		vpc.RegionCIDRInfo = state.RegionCIDRInfo
-	}
+	// Keep the order of the regions in the state, which the API returns sorted.
+	vpc.RegionCIDRInfo = keepRegionOrder(vpc.RegionCIDRInfo, state.RegionCIDRInfo)
 	diags := resp.State.Set(ctx, &vpc)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -413,17 +505,74 @@ func (r resourceVPC) ImportState(ctx context.Context, req resource.ImportStateRe
 	resp.State.SetAttribute(ctx, path.Root("vpc_id"), req.ID)
 }
 
-func isEqual(x []VPCRegionInfo, y []VPCRegionInfo) bool {
-	eqCtr := 0
-	for _, a := range x {
-		for _, b := range y {
-			if reflect.DeepEqual(a, b) {
-				eqCtr++
-			}
+// vpcRegionInfosFromSpecs maps the region specs of a VPC that the API returned, sorted by region.
+func vpcRegionInfosFromSpecs(specs []openapiclient.VpcRegionSpec) []VPCRegionInfo {
+	regionInfo := make([]VPCRegionInfo, len(specs))
+	for index, spec := range specs {
+		regionInfo[index] = vpcRegionInfoFromSpec(spec)
+	}
+	sort.Slice(regionInfo, func(i, j int) bool {
+		return regionInfo[i].Region.ValueString() < regionInfo[j].Region.ValueString()
+	})
+	return regionInfo
+}
+
+// vpcRegionInfoFromSpec maps a region spec of a VPC that the API returned. The API never returns
+// zone_ids, so they are the IDs of the zones it returns, in their order, which is the order they
+// were requested in. Both are null when YugabyteDB Aeon chose the zones.
+func vpcRegionInfoFromSpec(spec openapiclient.VpcRegionSpec) VPCRegionInfo {
+	info := VPCRegionInfo{
+		Region:  types.StringValue(spec.GetRegion()),
+		CIDR:    types.StringValue(spec.GetCidr()),
+		ZoneIDs: types.ListNull(types.StringType),
+		Zones:   types.ListNull(types.ObjectType{AttrTypes: vpcZoneAttrTypes}),
+	}
+	if zones := spec.GetZones(); len(zones) > 0 {
+		ids := make([]attr.Value, len(zones))
+		for i, zone := range zones {
+			ids[i] = types.StringValue(zone.GetZoneId())
 		}
+		info.ZoneIDs = types.ListValueMust(types.StringType, ids)
+		info.Zones = vpcZonesValue(zones)
 	}
-	if eqCtr != len(x) || len(y) != len(x) {
-		return false
+	return info
+}
+
+// vpcZonesValue maps availability zones, in their order, to a list of zone_id and zone_name.
+func vpcZonesValue(zones []openapiclient.AvailabilityZoneMapping) types.List {
+	values := make([]attr.Value, len(zones))
+	for i, zone := range zones {
+		values[i] = types.ObjectValueMust(vpcZoneAttrTypes, map[string]attr.Value{
+			"zone_id":   types.StringValue(zone.GetZoneId()),
+			"zone_name": types.StringValue(zone.GetZoneName()),
+		})
 	}
-	return true
+	return types.ListValueMust(types.ObjectType{AttrTypes: vpcZoneAttrTypes}, values)
+}
+
+// keepRegionOrder returns the regions read from the API in the order of prior, the planned or
+// state value, when both have the same regions. Otherwise it returns the regions as read. The
+// values always come from what was read, so a cidr or zone_ids that differs still shows, and the
+// computed zone_ids and zones, unknown in a plan, are known.
+func keepRegionOrder(read, prior []VPCRegionInfo) []VPCRegionInfo {
+	if len(read) == 0 && len(prior) == 0 {
+		return prior
+	}
+	if len(read) != len(prior) {
+		return read
+	}
+	byRegion := make(map[string]VPCRegionInfo, len(read))
+	for _, info := range read {
+		byRegion[info.Region.ValueString()] = info
+	}
+	kept := make([]VPCRegionInfo, len(prior))
+	for i, p := range prior {
+		info, ok := byRegion[p.Region.ValueString()]
+		if !ok {
+			return read
+		}
+		delete(byRegion, p.Region.ValueString())
+		kept[i] = info
+	}
+	return kept
 }

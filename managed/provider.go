@@ -193,7 +193,7 @@ func (p *provider) Resources(_ context.Context) []func() resource.Resource {
 }
 
 func (p *provider) DataSources(_ context.Context) []func() datasource.DataSource {
-	return []func() datasource.DataSource{
+	dataSources := []func() datasource.DataSource{
 		newDataSourceBackup,
 		newDataClusterName,
 		newDataSourceVPC,
@@ -201,6 +201,13 @@ func (p *provider) DataSources(_ context.Context) []func() datasource.DataSource
 		newDataSourceIntegration,
 		newDataSourceDbAuditLogging,
 	}
+
+	// Add the AWS VPC zone IDs data source only if the feature flag is enabled
+	if fflags.IsFeatureFlagEnabled(fflags.AwsVpcZoneIds) {
+		dataSources = append(dataSources, newDataSourceVPCZoneIDs)
+	}
+
+	return dataSources
 }
 
 // configuredProvider returns the provider a resource or data source is configured with. Until the

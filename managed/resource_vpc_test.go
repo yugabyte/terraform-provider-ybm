@@ -1,0 +1,268 @@
+/*
+ * Copyright © 2022-present Yugabyte, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package managed
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+
+	gomock "github.com/golang/mock/gomock"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	mocks "github.com/yugabyte/terraform-provider-ybm/mock_yugabytedb_managed_go_client_internal"
+	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
+)
+
+const (
+	testVpcAccountID = "test-account-id"
+	testVpcProjectID = "test-project-id"
+	testVpcID        = "test-vpc-id"
+)
+
+var vpcZoneObjectType = types.ObjectType{AttrTypes: vpcZoneAttrTypes}
+
+func zoneIDsValue(ids ...string) types.List {
+	values := make([]attr.Value, len(ids))
+	for i, id := range ids {
+		values[i] = types.StringValue(id)
+	}
+	return types.ListValueMust(types.StringType, values)
+}
+
+func zoneMappings(pairs ...string) []openapiclient.AvailabilityZoneMapping {
+	zones := []openapiclient.AvailabilityZoneMapping{}
+	for i := 0; i+1 < len(pairs); i += 2 {
+		zones = append(zones, *openapiclient.NewAvailabilityZoneMapping(pairs[i], pairs[i+1]))
+	}
+	return zones
+}
+
+func vpcRegionSpec(region, cidr string, zoneIDs []string, zones []openapiclient.AvailabilityZoneMapping) openapiclient.VpcRegionSpec {
+	spec := *openapiclient.NewVpcRegionSpecWithDefaults()
+	spec.SetRegion(region)
+	spec.SetCidr(cidr)
+	if zoneIDs != nil {
+		spec.SetZoneIds(zoneIDs)
+	}
+	if zones != nil {
+		spec.SetZones(zones)
+	}
+	return spec
+}
+
+// plannedRegion is a region_cidr_info element as Terraform plans it for a create: the computed
+// zones are unknown.
+func plannedRegion(region, cidr string, zoneIDs types.List) VPCRegionInfo {
+	return VPCRegionInfo{
+		Region:  types.StringValue(region),
+		CIDR:    types.StringValue(cidr),
+		ZoneIDs: zoneIDs,
+		Zones:   types.ListUnknown(vpcZoneObjectType),
+	}
+}
+
+// createVPC runs Create for a VPC planned with regions. It expects the API to be sent requested
+// as the region specs, and answers every read of the VPC with returned.
+func createVPC(t *testing.T, cloud string, regions []VPCRegionInfo, requested, returned []openapiclient.VpcRegionSpec) (VPC, *resource.CreateResponse) {
+	t.Helper()
+	ctx := context.Background()
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+	mockNetworkApi := mocks.NewMockNetworkApi(mockCtrl)
+	mockAccountApi := mocks.NewMockAccountApi(mockCtrl)
+	cfg := openapiclient.NewConfiguration()
+	apiClient := openapiclient.NewAPIClient(cfg)
+	apiClient.NetworkApi = mockNetworkApi
+	apiClient.AccountApi = mockAccountApi
+	r := resourceVPC{p: provider{configured: true, client: apiClient}}
+	httpOK := &http.Response{Status: "200 OK", StatusCode: 200}
+
+	accountRequest := getCurrentAccountRequest(ctx, cfg, mockAccountApi)
+	mockAccountApi.EXPECT().GetCurrentAccount(ctx).Return(*accountRequest).AnyTimes()
+	mockAccountApi.EXPECT().GetCurrentAccountExecute(*accountRequest).Return(*getCurrentAccountResponse(testVpcAccountID, testVpcProjectID), httpOK, nil).AnyTimes()
+
+	testClient := openapiclient.NewAPIClient(cfg)
+	createRequest := testClient.NetworkApi.CreateVpc(ctx, testVpcAccountID, testVpcProjectID)
+	createRequest.ApiService = mockNetworkApi
+	expected := createRequest.SingleTenantVpcRequest(*openapiclient.NewSingleTenantVpcRequest(
+		*openapiclient.NewSingleTenantVpcSpec("test-vpc", openapiclient.CloudEnum(cloud), requested)))
+
+	info := *openapiclient.NewSingleTenantVpcDataResponseInfo(testVpcID, []string{}, []string{}, openapiclient.VPCStateEnum("ACTIVE"))
+	info.SetExternalVpcId("vpc-0123")
+	vpcResponse := openapiclient.NewSingleTenantVpcResponse()
+	vpcResponse.SetData(*openapiclient.NewSingleTenantVpcDataResponse(
+		*openapiclient.NewSingleTenantVpcSpec("test-vpc", openapiclient.CloudEnum(cloud), returned), info))
+
+	getRequest := testClient.NetworkApi.GetSingleTenantVpc(ctx, testVpcAccountID, testVpcProjectID, testVpcID)
+	getRequest.ApiService = mockNetworkApi
+
+	mockNetworkApi.EXPECT().CreateVpc(ctx, testVpcAccountID, testVpcProjectID).Return(createRequest).Times(1)
+	mockNetworkApi.EXPECT().CreateVpcExecute(expected).Return(*vpcResponse, httpOK, nil).Times(1)
+	mockNetworkApi.EXPECT().GetSingleTenantVpc(ctx, testVpcAccountID, testVpcProjectID, testVpcID).Return(getRequest).AnyTimes()
+	mockNetworkApi.EXPECT().GetSingleTenantVpcExecute(getRequest).Return(*vpcResponse, httpOK, nil).AnyTimes()
+
+	schema, diags := resourceSchema(ctx, &resourceVPC{})
+	if diags.HasError() {
+		t.Fatalf("schema: %v", diags)
+	}
+	req := resource.CreateRequest{}
+	req.Plan.Schema = schema
+	resp := &resource.CreateResponse{}
+	resp.State.Schema = schema
+	if diags := req.Plan.Set(ctx, &VPC{
+		AccountID:      types.StringUnknown(),
+		ProjectID:      types.StringUnknown(),
+		VPCID:          types.StringUnknown(),
+		Name:           types.StringValue("test-vpc"),
+		Cloud:          types.StringValue(cloud),
+		GlobalCIDR:     types.StringUnknown(),
+		ExternalVPCID:  types.StringUnknown(),
+		RegionCIDRInfo: regions,
+	}); diags.HasError() {
+		t.Fatalf("plan: %v", diags)
+	}
+
+	r.Create(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("create: %v", resp.Diagnostics)
+	}
+	var state VPC
+	if diags := resp.State.Get(ctx, &state); diags.HasError() {
+		t.Fatalf("state: %v", diags)
+	}
+	return state, resp
+}
+
+func requireRegions(t *testing.T, got []VPCRegionInfo, want []VPCRegionInfo) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("got %d regions %v, want %d %v", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if !got[i].Region.Equal(want[i].Region) || !got[i].CIDR.Equal(want[i].CIDR) ||
+			!got[i].ZoneIDs.Equal(want[i].ZoneIDs) || !got[i].Zones.Equal(want[i].Zones) {
+			t.Errorf("region %d: got %v, want %v", i, got[i], want[i])
+		}
+	}
+}
+
+// Create sends zone_ids in the order given, and none when they are left out. The state keeps the
+// configured order of the regions, which the API returns sorted, with the zone_ids and zones read:
+// unknown in the plan, they must not change that order.
+func TestCreateVPC(t *testing.T) {
+	zones := zoneMappings("use1-az4", "us-east-1a", "use1-az1", "us-east-1b")
+	unknownIDs, noIDs, noZones := types.ListUnknown(types.StringType), types.ListNull(types.StringType), types.ListNull(vpcZoneObjectType)
+	cases := []struct {
+		name                string
+		cloud               string
+		planned             []VPCRegionInfo
+		requested, returned []openapiclient.VpcRegionSpec
+		want                []VPCRegionInfo
+	}{
+		{
+			name:      "AWS with zone IDs",
+			cloud:     "AWS",
+			planned:   []VPCRegionInfo{plannedRegion("us-east-1", "10.231.0.0/24", zoneIDsValue("use1-az4", "use1-az1"))},
+			requested: []openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", []string{"use1-az4", "use1-az1"}, nil)},
+			returned:  []openapiclient.VpcRegionSpec{vpcRegionSpec("us-east-1", "10.231.0.0/24", nil, zones)},
+			want: []VPCRegionInfo{{Region: types.StringValue("us-east-1"), CIDR: types.StringValue("10.231.0.0/24"),
+				ZoneIDs: zoneIDsValue("use1-az4", "use1-az1"), Zones: vpcZonesValue(zones)}},
+		},
+		{
+			name:  "GCP regions out of alphabetical order, without zone IDs",
+			cloud: "GCP",
+			planned: []VPCRegionInfo{
+				plannedRegion("us-west2", "10.9.0.0/24", unknownIDs),
+				plannedRegion("europe-central2", "10.231.0.0/24", unknownIDs),
+			},
+			requested: []openapiclient.VpcRegionSpec{
+				vpcRegionSpec("us-west2", "10.9.0.0/24", nil, nil),
+				vpcRegionSpec("europe-central2", "10.231.0.0/24", nil, nil),
+			},
+			returned: []openapiclient.VpcRegionSpec{
+				vpcRegionSpec("europe-central2", "10.231.0.0/24", nil, nil),
+				vpcRegionSpec("us-west2", "10.9.0.0/24", nil, nil),
+			},
+			want: []VPCRegionInfo{
+				{Region: types.StringValue("us-west2"), CIDR: types.StringValue("10.9.0.0/24"), ZoneIDs: noIDs, Zones: noZones},
+				{Region: types.StringValue("europe-central2"), CIDR: types.StringValue("10.231.0.0/24"), ZoneIDs: noIDs, Zones: noZones},
+			},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			state, _ := createVPC(t, c.cloud, c.planned, c.requested, c.returned)
+			requireRegions(t, state.RegionCIDRInfo, c.want)
+		})
+	}
+}
+
+// Regions planned with other zone_ids than the ones read keep the order read: the configured order
+// is kept only for the same regions, which TestCreateVPC covers.
+func TestKeepRegionOrder(t *testing.T) {
+	a := VPCRegionInfo{Region: types.StringValue("a"), CIDR: types.StringValue("10.0.0.0/24"), ZoneIDs: types.ListNull(types.StringType), Zones: types.ListNull(vpcZoneObjectType)}
+	b := VPCRegionInfo{Region: types.StringValue("b"), CIDR: types.StringValue("10.1.0.0/24"), ZoneIDs: zoneIDsValue("use1-az4"),
+		Zones: vpcZonesValue(zoneMappings("use1-az4", "us-east-1a"))}
+	read := []VPCRegionInfo{a, b}
+	// State from a provider without zone_ids has them null: the order is kept, with the values read.
+	requireRegions(t, keepRegionOrder(read, []VPCRegionInfo{
+		plannedRegion("b", "10.1.0.0/24", types.ListNull(types.StringType)),
+		plannedRegion("a", "10.0.0.0/24", types.ListNull(types.StringType)),
+	}), []VPCRegionInfo{b, a})
+	// Other regions than the ones read: the regions as read.
+	requireRegions(t, keepRegionOrder(read, []VPCRegionInfo{
+		plannedRegion("b", "10.1.0.0/24", types.ListNull(types.StringType)),
+		plannedRegion("c", "10.2.0.0/24", types.ListNull(types.StringType)),
+	}), read)
+}
+
+func vpcConfig(cloud interface{}, region map[string]interface{}) map[string]interface{} {
+	return map[string]interface{}{
+		"name":             "test-vpc",
+		"cloud":            cloud,
+		"region_cidr_info": []map[string]interface{}{region},
+	}
+}
+
+func TestVPCZoneIDsValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		flag    bool
+		config  map[string]interface{}
+		wantErr string
+	}{
+		{"flag off", false, vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az1"}}), "YBM_FF_AWS_VPC_ZONE_IDS=true"},
+		{"not AWS", true, vpcConfig("GCP", map[string]interface{}{"region": "us-west2", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az1"}}), "supported only for AWS"},
+		{"zone name", true, vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"us-east-1a"}}), "not a zone name"},
+		{"valid", true, vpcConfig("AWS", map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az4", "use1-az1"}}), ""},
+		{"unknown cloud", true, vpcConfig(unknown{}, map[string]interface{}{"region": "us-east-1", "cidr": "10.231.0.0/24", "zone_ids": []string{"use1-az1"}}), ""},
+		{"no zone_ids with the flag off", false, vpcConfig("GCP", map[string]interface{}{"region": "us-west2", "cidr": "10.231.0.0/24"}), ""},
+	}
+	h := newTfHarness(t)
+	prior := tftypes.NewValue(h.resourceType("ybm_vpc"), nil)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.flag {
+				t.Setenv("YBM_FF_AWS_VPC_ZONE_IDS", "true")
+			} else {
+				t.Setenv("YBM_FF_AWS_VPC_ZONE_IDS", "")
+			}
+			res := h.with(t).plan("ybm_vpc", prior, c.config)
+			if c.wantErr == "" {
+				if hasErrors(res.diags) {
+					t.Fatalf("unexpected errors: %s", diagText(res.diags))
+				}
+				return
+			}
+			if !hasErrors(res.diags) || !strings.Contains(diagText(res.diags), c.wantErr) {
+				t.Fatalf("got %q, want an error containing %q", diagText(res.diags), c.wantErr)
+			}
+		})
+	}
+}

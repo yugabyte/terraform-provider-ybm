@@ -8,7 +8,6 @@ package managed
 import (
 	"context"
 	"fmt"
-	"sort"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -62,7 +61,34 @@ func (r *dataVPCType) Schema(_ context.Context, _ datasource.SchemaRequest, resp
 							Optional: true,
 							Computed: true,
 						},
+						"zone_ids": schema.ListAttribute{
+							Description: vpcZoneIDsReadDescription,
+							ElementType: types.StringType,
+							Computed:    true,
+						},
+						"zones": vpcZonesDataSourceAttribute(vpcZonesDescription),
 					},
+				},
+			},
+		},
+	}
+}
+
+// vpcZonesDataSourceAttribute is the schema of a list of availability zones, as zone_id and
+// zone_name, in the VPC data sources.
+func vpcZonesDataSourceAttribute(description string) schema.ListNestedAttribute {
+	return schema.ListNestedAttribute{
+		Description: description,
+		Computed:    true,
+		NestedObject: schema.NestedAttributeObject{
+			Attributes: map[string]schema.Attribute{
+				"zone_id": schema.StringAttribute{
+					Description: vpcZoneIDDescription,
+					Computed:    true,
+				},
+				"zone_name": schema.StringAttribute{
+					Description: vpcZoneNameDescription,
+					Computed:    true,
 				},
 			},
 		},
@@ -210,19 +236,7 @@ func dataSourceVPCRead(ctx context.Context, accountId string, projectId string, 
 	}
 
 	if v, ok := vpcResp.Spec.GetRegionSpecsOk(); ok {
-		regionInfo := make([]VPCRegionInfo, len(*v))
-		for index, info := range *v {
-			region := info.GetRegion()
-			cidr := info.GetCidr()
-			regionInfo[index] = VPCRegionInfo{
-				Region: types.StringValue(region),
-				CIDR:   types.StringValue(cidr),
-			}
-		}
-		sort.Slice(regionInfo, func(i, j int) bool {
-			return string(regionInfo[i].Region.ValueString()) < string(regionInfo[j].Region.ValueString())
-		})
-		vpc.RegionCIDRInfo = regionInfo
+		vpc.RegionCIDRInfo = vpcRegionInfosFromSpecs(*v)
 	}
 	return vpc, nil
 }

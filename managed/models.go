@@ -264,8 +264,18 @@ type VPC struct {
 }
 
 type VPCRegionInfo struct {
-	Region types.String `tfsdk:"region"`
-	CIDR   types.String `tfsdk:"cidr"`
+	Region  types.String `tfsdk:"region"`
+	CIDR    types.String `tfsdk:"cidr"`
+	ZoneIDs types.List   `tfsdk:"zone_ids"`
+	Zones   types.List   `tfsdk:"zones"`
+}
+
+type VPCZoneIDs struct {
+	AccountID types.String `tfsdk:"account_id"`
+	ProjectID types.String `tfsdk:"project_id"`
+	Region    types.String `tfsdk:"region"`
+	Zones     types.List   `tfsdk:"zones"`
+	MaxZones  types.Int64  `tfsdk:"max_zones"`
 }
 
 type ReadReplicas struct {
