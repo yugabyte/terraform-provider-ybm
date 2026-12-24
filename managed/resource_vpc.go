@@ -551,10 +551,9 @@ func vpcZonesValue(zones []openapiclient.AvailabilityZoneMapping) types.List {
 }
 
 // keepRegionOrder returns the regions read from the API in the order of prior, the planned or
-// state value, when both have the same regions with the same cidr and zone_ids. Planned zone_ids
-// not known yet, as when they are left out of a create, match any. Otherwise it returns the
-// regions as read. The values always come from what was read, so that the computed zone_ids and
-// zones, unknown in a plan, are known.
+// state value, when both have the same regions. Otherwise it returns the regions as read. The
+// values always come from what was read, so a cidr or zone_ids that differs still shows, and the
+// computed zone_ids and zones, unknown in a plan, are known.
 func keepRegionOrder(read, prior []VPCRegionInfo) []VPCRegionInfo {
 	if len(read) == 0 && len(prior) == 0 {
 		return prior
@@ -569,7 +568,7 @@ func keepRegionOrder(read, prior []VPCRegionInfo) []VPCRegionInfo {
 	kept := make([]VPCRegionInfo, len(prior))
 	for i, p := range prior {
 		info, ok := byRegion[p.Region.ValueString()]
-		if !ok || !p.CIDR.Equal(info.CIDR) || (!p.ZoneIDs.IsUnknown() && !p.ZoneIDs.Equal(info.ZoneIDs)) {
+		if !ok {
 			return read
 		}
 		delete(byRegion, p.Region.ValueString())

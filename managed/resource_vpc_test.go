@@ -206,16 +206,20 @@ func TestCreateVPC(t *testing.T) {
 // Regions planned with other zone_ids than the ones read keep the order read: the configured order
 // is kept only for the same regions, which TestCreateVPC covers.
 func TestKeepRegionOrder(t *testing.T) {
-	read := []VPCRegionInfo{
-		{Region: types.StringValue("a"), CIDR: types.StringValue("10.0.0.0/24"), ZoneIDs: types.ListNull(types.StringType), Zones: types.ListNull(vpcZoneObjectType)},
-		{Region: types.StringValue("b"), CIDR: types.StringValue("10.1.0.0/24"), ZoneIDs: zoneIDsValue("use1-az4"),
-			Zones: vpcZonesValue(zoneMappings("use1-az4", "us-east-1a"))},
-	}
-	prior := []VPCRegionInfo{
-		plannedRegion("b", "10.1.0.0/24", zoneIDsValue("use1-az1")),
+	a := VPCRegionInfo{Region: types.StringValue("a"), CIDR: types.StringValue("10.0.0.0/24"), ZoneIDs: types.ListNull(types.StringType), Zones: types.ListNull(vpcZoneObjectType)}
+	b := VPCRegionInfo{Region: types.StringValue("b"), CIDR: types.StringValue("10.1.0.0/24"), ZoneIDs: zoneIDsValue("use1-az4"),
+		Zones: vpcZonesValue(zoneMappings("use1-az4", "us-east-1a"))}
+	read := []VPCRegionInfo{a, b}
+	// State from a provider without zone_ids has them null: the order is kept, with the values read.
+	requireRegions(t, keepRegionOrder(read, []VPCRegionInfo{
+		plannedRegion("b", "10.1.0.0/24", types.ListNull(types.StringType)),
 		plannedRegion("a", "10.0.0.0/24", types.ListNull(types.StringType)),
-	}
-	requireRegions(t, keepRegionOrder(read, prior), read)
+	}), []VPCRegionInfo{b, a})
+	// Other regions than the ones read: the regions as read.
+	requireRegions(t, keepRegionOrder(read, []VPCRegionInfo{
+		plannedRegion("b", "10.1.0.0/24", types.ListNull(types.StringType)),
+		plannedRegion("c", "10.2.0.0/24", types.ListNull(types.StringType)),
+	}), read)
 }
 
 func vpcConfig(cloud interface{}, region map[string]interface{}) map[string]interface{} {
