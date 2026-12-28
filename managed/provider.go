@@ -31,6 +31,8 @@ type provider struct {
 	version    string
 	configured bool
 	client     *openapiclient.APIClient
+	// plannedRegions lets ybm_autoscaler_policy see what ybm_cluster planned in the same run.
+	plannedRegions *plannedRegionFlags
 }
 
 func (p *provider) Metadata(_ context.Context, _ fwprovider.MetadataRequest, resp *fwprovider.MetadataResponse) {
@@ -143,6 +145,7 @@ func (p *provider) Configure(ctx context.Context, req fwprovider.ConfigureReques
 	api_client.GetConfig().UserAgent = "terraform-provider-ybm/" + p.version
 
 	p.client = api_client
+	p.plannedRegions = &plannedRegionFlags{}
 	p.configured = true
 	resp.ResourceData = p
 	resp.DataSourceData = p

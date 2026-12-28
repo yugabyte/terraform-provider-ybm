@@ -94,6 +94,8 @@ For example, `0 2 * * 0` runs every Sunday at 02:00 UTC, and `30 1 * * 1,4` runs
 
 When a region has an ACTIVE autoscaler policy, set `ignore_num_nodes_changes = true` on the corresponding `cluster_region_info` entry. This prevents node count changes made by the autoscaler from being treated as Terraform drift.
 
+`terraform plan` warns about each region that has an ACTIVE policy, or activates one, without this setting.
+
 Setting `ignore_num_nodes_changes = true` does not prevent intentional node count changes made in the Terraform configuration. If `num_nodes` is explicitly changed in the configuration, Terraform will apply the new value.
 
 To resume managing `num_nodes` with Terraform, set `ignore_num_nodes_changes = false` and review the resulting Terraform plan before applying.

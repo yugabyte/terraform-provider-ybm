@@ -111,6 +111,34 @@ func getMemoryFromInstanceType(ctx context.Context, apiClient *openapiclient.API
 	return 0, false, "Node with the given number of CPU cores doesn't exist in the given region."
 }
 
+// getMemoryForClusterEdit returns the memory of the node size with numCores that an existing
+// cluster can be edited to in the given regions. These sizes come from the cluster's own instance
+// type family, which is what the edit API checks against. The account-wide list used for new
+// clusters can return another family for the same region.
+func getMemoryForClusterEdit(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, projectId string, clusterId string, regions []string, numCores int32) (memory int32, memoryOK bool, errorMessage string) {
+	instanceResp, resp, err := apiClient.ClusterApi.GetSupportedNodeConfigurationsForClusterEdit(context.Background(), accountId, projectId, clusterId).Regions(regions).Execute()
+	if err != nil {
+		return 0, false, getErrorMessage(resp, err)
+	}
+	for _, nodeConfigList := range instanceResp.GetData() {
+		if memory, ok := memoryForNumCores(nodeConfigList, numCores); ok {
+			tflog.Debug(ctx, fmt.Sprintf("Found a node size with %v cores and %v MB memory for editing cluster %v in the regions %v", numCores, memory, clusterId, regions))
+			return memory, true, ""
+		}
+	}
+	return 0, false, fmt.Sprintf("Node with %v CPU cores is not available for editing this cluster in the regions %v.", numCores, regions)
+}
+
+// memoryForNumCores returns the memory of the first node configuration with numCores.
+func memoryForNumCores(nodeConfigList []openapiclient.NodeConfigurationResponseItem, numCores int32) (int32, bool) {
+	for _, nodeConfig := range nodeConfigList {
+		if nodeConfig.GetNumCores() == numCores {
+			return nodeConfig.GetMemoryMb(), true
+		}
+	}
+	return 0, false
+}
+
 func getDiskSizeFromInstanceType(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, cloud string, tier string, region string, numCores int32) (diskSize int32, diskSizeOK bool, errorMessage string) {
 	instanceResp, resp, err := apiClient.ClusterApi.GetSupportedNodeConfigurationsByAccount(context.Background(), accountId).Cloud(cloud).Tier(tier).Regions([]string{region}).Execute()
 	if err != nil {

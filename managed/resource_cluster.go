@@ -898,7 +898,8 @@ var _ resource.ResourceWithModifyPlan = &resourceCluster{}
 
 // ModifyPlan blocks changing ignore_num_nodes_changes while the current YBM node
 // count differs from configured num_nodes. Node counts must be aligned before
-// changing Terraform's node-count management behavior.
+// changing Terraform's node-count management behavior. It also warns about regions that
+// are autoscaled without ignore_num_nodes_changes.
 func (r resourceCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	resp.Plan = req.Plan
 
@@ -906,6 +907,8 @@ func (r resourceCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if req.Plan.Raw.IsNull() {
 		return
 	}
+
+	recordPlannedRegions(ctx, req.Plan, r.p.plannedRegions)
 
 	modifySingleRegionDefaultPlan(ctx, req, resp)
 	if resp.Diagnostics.HasError() {
@@ -934,6 +937,14 @@ func (r resourceCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 		return
 	}
 
+	var accountId, projectId, clusterId types.String
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("account_id"), &accountId)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("project_id"), &projectId)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("cluster_id"), &clusterId)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	stateByRegion := regionInfoByRegion(stateRegions)
 
 	needsLiveNumNodes := false
@@ -952,13 +963,6 @@ func (r resourceCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if needsLiveNumNodes {
 		// Read masks node-count drift while ignore is enabled, so fetch the live
 		// count when disabling ignore.
-		var accountId, projectId, clusterId types.String
-		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("account_id"), &accountId)...)
-		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("project_id"), &projectId)...)
-		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("cluster_id"), &clusterId)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
 		if accountId.IsNull() || accountId.IsUnknown() ||
 			projectId.IsNull() || projectId.IsUnknown() ||
 			clusterId.IsNull() || clusterId.IsUnknown() ||
@@ -986,6 +990,10 @@ func (r resourceCluster) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	}
 
 	addIgnoreNumNodesDriftErrors(&resp.Diagnostics, configRegions, stateRegions, liveNumNodesByRegion)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	warnIfAutoscaledWithoutIgnore(ctx, &resp.Diagnostics, configRegions, accountId, projectId, clusterId, r.p.client)
 }
 
 // modifySingleRegionDefaultPlan keeps the plan in step with createClusterSpec, which forces
@@ -1092,6 +1100,34 @@ func editBackupScheduleV2(ctx context.Context, backupScheduleStruct BackupSchedu
 	return nil
 }
 
+// currentNodeInfoByRegion returns the current cores and memory of each region of a cluster. A
+// region without its own node info gets the cluster's node info.
+func currentNodeInfoByRegion(spec openapiclient.ClusterSpec) map[string]openapiclient.OptionalClusterNodeInfo {
+	result := make(map[string]openapiclient.OptionalClusterNodeInfo)
+	clusterNodeInfo, hasClusterNodeInfo := spec.ClusterInfo.GetNodeInfoOk()
+	for _, regionInfo := range spec.ClusterRegionInfo {
+		region := regionInfo.PlacementInfo.CloudInfo.GetRegion()
+		if nodeInfo, ok := regionInfo.GetNodeInfoOk(); ok && nodeInfo != nil && nodeInfo.MemoryMb > 0 {
+			result[region] = *nodeInfo
+		} else if hasClusterNodeInfo && clusterNodeInfo != nil && clusterNodeInfo.MemoryMb > 0 {
+			result[region] = openapiclient.OptionalClusterNodeInfo{
+				NumCores: clusterNodeInfo.NumCores,
+				MemoryMb: clusterNodeInfo.MemoryMb,
+			}
+		}
+	}
+	return result
+}
+
+// planRegionCodes returns the region codes of the planned cluster regions.
+func planRegionCodes(regions []RegionInfo) []string {
+	codes := make([]string, 0, len(regions))
+	for _, region := range regions {
+		codes = append(codes, region.Region.ValueString())
+	}
+	return codes
+}
+
 func createClusterSpec(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, projectId string, plan Cluster, state Cluster, clusterExists bool) (clusterSpec *openapiclient.ClusterSpec, clusterSpecOK bool, errorMessage string) {
 	var diskSizeGb int32
 	var diskSizeOK bool
@@ -1120,12 +1156,15 @@ func createClusterSpec(ctx context.Context, apiClient *openapiclient.APIClient, 
 	pseInfoMap := make(map[string]openapiclient.PrivateServiceEndpointRegionSpec)
 	actualNumNodesMap := make(map[string]int32)
 	stateRegionsByCode := regionInfoByRegion(state.ClusterRegionInfo)
+	// Current cores and memory of each region of an existing cluster.
+	currentNodeInfoMap := make(map[string]openapiclient.OptionalClusterNodeInfo)
 	if clusterExists {
 		clusterResp, response, err := apiClient.ClusterApi.GetCluster(context.Background(), accountId, projectId, state.ClusterID.ValueString()).Execute()
 		if err != nil {
 			errMsg := getErrorMessage(response, err)
 			return nil, false, errMsg
 		}
+		currentNodeInfoMap = currentNodeInfoByRegion(clusterResp.Data.Spec)
 		for _, regionInfo := range clusterResp.Data.Spec.ClusterRegionInfo {
 			region := regionInfo.PlacementInfo.CloudInfo.GetRegion()
 			actualNumNodesMap[region] = regionInfo.PlacementInfo.GetNumNodes()
@@ -1173,9 +1212,25 @@ func createClusterSpec(ctx context.Context, apiClient *openapiclient.APIClient, 
 			numCores = int32(regionInfo.NumCores.ValueInt64())
 		}
 
-		memoryMb, memoryOK, message = getMemoryFromInstanceType(ctx, apiClient, accountId, cloud, tier, region, numCores)
+		memoryOK = false
+		if clusterExists {
+			// An edit must stay within the cluster's current instance type family, so the memory
+			// comes from the cluster itself and not from the account's sizes for new clusters,
+			// which can be another family (for example after a regional instance type override).
+			if current, ok := currentNodeInfoMap[region]; ok && current.NumCores == numCores {
+				memoryMb, memoryOK = current.MemoryMb, true
+			} else {
+				memoryMb, memoryOK, message = getMemoryForClusterEdit(ctx, apiClient, accountId, projectId, state.ClusterID.ValueString(), planRegionCodes(plan.ClusterRegionInfo), numCores)
+				if !memoryOK {
+					tflog.Debug(ctx, fmt.Sprintf("No edit node size with %v cores for cluster %v (%v), using the account's node sizes for region %v", numCores, state.ClusterID.ValueString(), message, region))
+				}
+			}
+		}
 		if !memoryOK {
-			return nil, false, message
+			memoryMb, memoryOK, message = getMemoryFromInstanceType(ctx, apiClient, accountId, cloud, tier, region, numCores)
+			if !memoryOK {
+				return nil, false, message
+			}
 		}
 
 		if !regionInfo.DiskSizeGb.IsUnknown() && !regionInfo.DiskSizeGb.IsNull() {
@@ -2751,7 +2806,9 @@ func resourceClusterRead(ctx context.Context, clusterId string, backUpSchedules 
 				IsDefault:                  types.BoolValue(info.GetIsDefault()),
 				BackupReplicationGCPTarget: backupReplicationGCPTarget,
 				BackupRegion:               backupRegion,
-				IgnoreNumNodesChanges:      types.BoolValue(false),
+				// Terraform-only setting the API does not return. Null matches a config that leaves it
+				// unset, so an import shows no diff; callers restore a managed value afterwards.
+				IgnoreNumNodesChanges: types.BoolNull(),
 			}
 			clusterRegionInfo[destIndex] = regionInfo
 		}
