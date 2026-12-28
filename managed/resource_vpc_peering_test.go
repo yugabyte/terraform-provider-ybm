@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
@@ -39,8 +38,8 @@ type fakePeeringAPI struct {
 	requests []string
 	// lastCreate is the customer_vpc of the last create request.
 	lastCreate map[string]interface{}
-	// omitCIDRs answers as an apiserver older than the cidrs field: with cidr only.
-	omitCIDRs bool
+	// reverseEdits saves the CIDRs of an edit in the reverse order, so the API's cidr is another one.
+	reverseEdits bool
 	// edits holds the CIDRs of each edit request, in the order sent.
 	edits [][]string
 	// editReplies are answers to the next edit requests, in place of the edit.
@@ -168,6 +167,10 @@ func (f *fakePeeringAPI) edit(w http.ResponseWriter, id string, body []byte) {
 		f.fail(w, reply.status, reply.detail)
 		return
 	}
+	if p.Spec.CustomerVpc.CloudInfo.Code != openapiclient.CLOUDENUM_AWS {
+		f.fail(w, http.StatusBadRequest, "Only the CIDRs of an AWS VPC peering can be edited")
+		return
+	}
 	switch p.Info.State {
 	case openapiclient.PEERINGSTATEENUM_ACTIVE:
 		if fmt.Sprint(slices.Sorted(slices.Values(cidrs))) == fmt.Sprint(slices.Sorted(slices.Values(p.Spec.CustomerVpc.GetCidrs()))) {
@@ -179,6 +182,10 @@ func (f *fakePeeringAPI) edit(w http.ResponseWriter, id string, body []byte) {
 		f.conflicts++
 		f.fail(w, http.StatusConflict, "Cannot edit VPC peering 'app-peer' in state "+string(p.Info.State))
 		return
+	}
+	if f.reverseEdits {
+		cidrs = slices.Clone(cidrs)
+		slices.Reverse(cidrs)
 	}
 	p.Spec.CustomerVpc.SetCidrs(cidrs)
 	p.Spec.CustomerVpc.SetCidr(cidrs[0])
@@ -202,9 +209,6 @@ func (f *fakePeeringAPI) fail(w http.ResponseWriter, status int, detail string) 
 // view returns a peering as the API returns it.
 func (f *fakePeeringAPI) view(p *openapiclient.VpcPeeringData) *openapiclient.VpcPeeringData {
 	out := *p
-	if f.omitCIDRs {
-		out.Spec.CustomerVpc.Cidrs = nil
-	}
 	return &out
 }
 
@@ -260,6 +264,22 @@ func awsPeeringConfig(infoAttrs map[string]interface{}) map[string]interface{} {
 		"yugabytedb_vpc_id":    "aeon-vpc",
 		"application_vpc_info": info,
 	}
+}
+
+// gcpPeeringConfig returns the config of a GCP peering with the given application_vpc_info
+// attributes.
+func gcpPeeringConfig(infoAttrs map[string]interface{}) map[string]interface{} {
+	info := map[string]interface{}{"cloud": "GCP", "project": "gcp-project", "vpc_id": "app-network"}
+	for k, v := range infoAttrs {
+		info[k] = v
+	}
+	return map[string]interface{}{"name": "app-peer", "yugabytedb_vpc_id": "aeon-vpc", "application_vpc_info": info}
+}
+
+// cidrOf returns the cidr of a state.
+func cidrOf(t *testing.T, state tftypes.Value) string {
+	t.Helper()
+	return stringOf(t, applicationVPCInfo(t, state)["cidr"])
 }
 
 // applicationVPCInfo returns the application_vpc_info of a state.
@@ -340,48 +360,40 @@ func createPeering(t *testing.T, h *tfHarness, config map[string]interface{}) tf
 }
 
 // A create sends what the config has, and a refresh then plans no change. cidr is the first CIDR
-// the API returns, and the provider sends cidrs sorted.
+// the API returns.
 func TestVPCPeeringCreate(t *testing.T) {
 	for name, tc := range map[string]struct {
 		attrs map[string]interface{}
-		// omitCIDRs answers as an apiserver older than the cidrs field.
-		omitCIDRs bool
-		// The request has wantCIDR as cidr, or wantSent as cidrs.
-		wantCIDR  string
-		wantSent  []string
-		wantState []string
+		// The request has wantCIDR as cidr, or wantSent as cidrs, in any order.
+		wantCIDR string
+		wantSent []string
 	}{
-		"cidr": {
-			attrs:     map[string]interface{}{"cidr": "10.0.0.0/16"},
-			wantCIDR:  "10.0.0.0/16",
-			wantState: []string{"10.0.0.0/16"},
-		},
-		"cidrs": {
-			attrs:     map[string]interface{}{"cidrs": []string{"10.1.0.0/16", "10.0.0.0/16"}},
-			wantSent:  []string{"10.0.0.0/16", "10.1.0.0/16"},
-			wantState: []string{"10.0.0.0/16", "10.1.0.0/16"},
-		},
-		"older API": {
-			attrs:     map[string]interface{}{"cidr": "10.0.0.0/16"},
-			omitCIDRs: true,
-			wantCIDR:  "10.0.0.0/16",
-			wantState: []string{"10.0.0.0/16"},
-		},
+		"cidr":  {attrs: map[string]interface{}{"cidr": "10.0.0.0/16"}, wantCIDR: "10.0.0.0/16"},
+		"cidrs": {attrs: map[string]interface{}{"cidrs": []string{"10.1.0.0/16", "10.0.0.0/16"}}, wantSent: []string{"10.0.0.0/16", "10.1.0.0/16"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, fake := newPeeringHarness(t)
-			fake.omitCIDRs = tc.omitCIDRs
 			config := awsPeeringConfig(tc.attrs)
 
 			state := createPeering(t, h, config)
 			body := fake.lastCreate
-			if tc.wantCIDR != "" && (body["cidr"] != tc.wantCIDR || body["cidrs"] != nil) {
-				t.Errorf("the create request has cidr %v and cidrs %v, want cidr %s only", body["cidr"], body["cidrs"], tc.wantCIDR)
+			want := tc.wantSent
+			if tc.wantCIDR != "" {
+				want = []string{tc.wantCIDR}
+				if body["cidr"] != tc.wantCIDR || body["cidrs"] != nil {
+					t.Errorf("the create request has cidr %v and cidrs %v, want cidr %s only", body["cidr"], body["cidrs"], tc.wantCIDR)
+				}
+			} else {
+				sent, _ := body["cidrs"].([]interface{})
+				var got []string
+				for _, c := range sent {
+					got = append(got, fmt.Sprint(c))
+				}
+				if !slices.Equal(slices.Sorted(slices.Values(got)), tc.wantSent) || body["cidr"] != nil {
+					t.Errorf("the create request has cidr %v and cidrs %v, want cidrs %v only", body["cidr"], body["cidrs"], tc.wantSent)
+				}
 			}
-			if tc.wantSent != nil && (fmt.Sprint(body["cidrs"]) != fmt.Sprint(tc.wantSent) || body["cidr"] != nil) {
-				t.Errorf("the create request has cidr %v and cidrs %v, want cidrs %v only", body["cidr"], body["cidrs"], tc.wantSent)
-			}
-			requireCIDRs(t, state, tc.wantState[0], tc.wantState...)
+			requireCIDRs(t, state, fake.peerings["peering-1"].Spec.CustomerVpc.GetCidr(), want...)
 			requireNoChange(t, h, h.read(testPeeringResource, state), config)
 
 			if diags := h.destroy(testPeeringResource, state); hasErrors(diags) {
@@ -401,7 +413,7 @@ func TestVPCPeeringCIDRDeprecationWarning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(diagText(validated.Diagnostics), "Use cidrs instead") {
+	if !strings.Contains(diagText(validated.Diagnostics), `replace cidr = "X" with cidrs = ["X"]`) {
 		t.Errorf("no deprecation warning for cidr: %s", diagText(validated.Diagnostics))
 	}
 }
@@ -428,12 +440,10 @@ func TestVPCPeeringMoveFromCIDRToCIDRs(t *testing.T) {
 		old := withoutCIDRs(t, createPeering(t, h, cidrConfig))
 		writes := len(fake.writes())
 
+		// The plan is an update that records cidrs, and shows cidr as known after apply.
 		p := h.plan(testPeeringResource, old, cidrsConfig)
 		if hasErrors(p.diags) || p.requiresReplace {
 			t.Fatalf("plan: replace %v, %s", p.requiresReplace, diagText(p.diags))
-		}
-		if cidr := applicationVPCInfo(t, p.planned)["cidr"]; !cidr.IsKnown() || stringOf(t, cidr) != "10.0.0.0/16" {
-			t.Errorf("cidr is planned as %v, want it to stay 10.0.0.0/16", cidr)
 		}
 		updated, diags := h.apply(testPeeringResource, old, cidrsConfig)
 		if hasErrors(diags) {
@@ -463,17 +473,40 @@ func withoutCIDRs(t *testing.T, state tftypes.Value) tftypes.Value {
 	return out
 }
 
-// A config with cidr plans no change after CIDRs are added outside Terraform. cidr stays the first
-// CIDR, and cidrs shows all of them.
+// A config with cidr plans no change after CIDRs are added outside Terraform, also when its CIDR is
+// no longer the first one the API returns. cidrs shows all of them.
 func TestVPCPeeringCIDRsAddedOutsideTerraform(t *testing.T) {
+	for name, outside := range map[string][]string{
+		"after":  {"10.0.0.0/16", "10.1.0.0/16"},
+		"before": {"10.1.0.0/16", "10.0.0.0/16"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, fake := newPeeringHarness(t)
+			config := awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"})
+			state := createPeering(t, h, config)
+
+			fake.setCIDRs("peering-1", outside...)
+			refreshed := h.read(testPeeringResource, state)
+			requireCIDRs(t, refreshed, "10.0.0.0/16", "10.0.0.0/16", "10.1.0.0/16")
+			requireNoChange(t, h, refreshed, config)
+		})
+	}
+}
+
+// When the CIDR of a config with cidr is removed outside Terraform, cidr is another CIDR of the
+// peering, and the plan fails: cidr cannot change.
+func TestVPCPeeringCIDRRemovedOutsideTerraform(t *testing.T) {
 	h, fake := newPeeringHarness(t)
 	config := awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"})
 	state := createPeering(t, h, config)
 
-	fake.setCIDRs("peering-1", "10.0.0.0/16", "10.1.0.0/16")
+	fake.setCIDRs("peering-1", "10.1.0.0/16")
 	refreshed := h.read(testPeeringResource, state)
-	requireCIDRs(t, refreshed, "10.0.0.0/16", "10.0.0.0/16", "10.1.0.0/16")
-	requireNoChange(t, h, refreshed, config)
+	requireCIDRs(t, refreshed, "10.1.0.0/16", "10.1.0.0/16")
+	p := h.plan(testPeeringResource, refreshed, config)
+	if !strings.Contains(diagText(p.diags), "cidr cannot change. Use cidrs.") {
+		t.Errorf("got %s, want the plan to fail", diagText(p.diags))
+	}
 }
 
 // The order of cidrs does not matter: a config that lists the same CIDRs in another order plans no
@@ -484,22 +517,26 @@ func TestVPCPeeringCIDRsOrderPlansNoChange(t *testing.T) {
 	requireNoChange(t, h, h.read(testPeeringResource, state), awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.1.0.0/16", "10.0.0.0/16"}}))
 }
 
-// On AWS a change to cidrs edits the peering in place. The provider sends the CIDRs sorted, so the
-// planned cidr is the first of them, and the refreshed peering then plans no change.
+// A change to cidrs edits the peering in place, and the refreshed peering then plans no change.
+// cidr stays the same while the peering still has it, else it is the first CIDR the API returns.
 func TestVPCPeeringEditCIDRs(t *testing.T) {
 	for name, tc := range map[string]struct {
 		from, to map[string]interface{}
-		// wantSent are the CIDRs of the edit request, and the first of them is the new cidr.
+		// wantSent are the CIDRs of the edit request, in any order.
 		wantSent []string
+		// wantCIDR is the new cidr, or empty for the first CIDR the API returns.
+		wantCIDR string
 	}{
-		"add":                  {map[string]interface{}{"cidrs": []string{"10.1.0.0/16"}}, map[string]interface{}{"cidrs": []string{"10.1.0.0/16", "10.0.0.0/16"}}, []string{"10.0.0.0/16", "10.1.0.0/16"}},
-		"remove":               {map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}}, map[string]interface{}{"cidrs": []string{"10.1.0.0/16"}}, []string{"10.1.0.0/16"}},
-		"add and remove":       {map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}, map[string]interface{}{"cidrs": []string{"10.2.0.0/16", "10.1.0.0/16"}}, []string{"10.1.0.0/16", "10.2.0.0/16"}},
-		"from cidr, with more": {map[string]interface{}{"cidr": "10.0.0.0/16"}, map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}}, []string{"10.0.0.0/16", "10.1.0.0/16"}},
-		"older provider, more": {nil, map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}}, []string{"10.0.0.0/16", "10.1.0.0/16"}},
+		"add":                  {map[string]interface{}{"cidrs": []string{"10.1.0.0/16"}}, map[string]interface{}{"cidrs": []string{"10.1.0.0/16", "10.0.0.0/16"}}, []string{"10.0.0.0/16", "10.1.0.0/16"}, "10.1.0.0/16"},
+		"remove":               {map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}}, map[string]interface{}{"cidrs": []string{"10.1.0.0/16"}}, []string{"10.1.0.0/16"}, "10.1.0.0/16"},
+		"add and remove":       {map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}, map[string]interface{}{"cidrs": []string{"10.2.0.0/16", "10.1.0.0/16"}}, []string{"10.1.0.0/16", "10.2.0.0/16"}, ""},
+		"from cidr, with more": {map[string]interface{}{"cidr": "10.0.0.0/16"}, map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}}, []string{"10.0.0.0/16", "10.1.0.0/16"}, "10.0.0.0/16"},
+		"older provider, more": {nil, map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}}, []string{"10.0.0.0/16", "10.1.0.0/16"}, "10.0.0.0/16"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, fake := newPeeringHarness(t)
+			// The API's cidr is then not the first CIDR the provider sends.
+			fake.reverseEdits = true
 			var prior tftypes.Value
 			if tc.from == nil {
 				prior = withoutCIDRs(t, createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"})))
@@ -513,9 +550,6 @@ func TestVPCPeeringEditCIDRs(t *testing.T) {
 			if hasErrors(p.diags) || p.requiresReplace {
 				t.Fatalf("plan: replace %v, %s", p.requiresReplace, diagText(p.diags))
 			}
-			if cidr := applicationVPCInfo(t, p.planned)["cidr"]; !cidr.IsKnown() || stringOf(t, cidr) != tc.wantSent[0] {
-				t.Errorf("cidr is planned as %v, want %q", cidr, tc.wantSent[0])
-			}
 			// apply also checks that the new state is what the plan said.
 			state, diags := h.apply(testPeeringResource, prior, config)
 			if hasErrors(diags) {
@@ -524,10 +558,14 @@ func TestVPCPeeringEditCIDRs(t *testing.T) {
 			if got := fake.writes()[writes:]; len(got) != 1 || !strings.HasPrefix(got[0], http.MethodPatch) {
 				t.Errorf("the apply sent %v, want one edit", got)
 			}
-			if got := fake.edits[len(fake.edits)-1]; !slices.Equal(got, tc.wantSent) {
+			if got := slices.Sorted(slices.Values(fake.edits[len(fake.edits)-1])); !slices.Equal(got, tc.wantSent) {
 				t.Errorf("the edit sent %v, want %v", got, tc.wantSent)
 			}
-			requireCIDRs(t, state, tc.wantSent[0], tc.wantSent...)
+			wantCIDR := tc.wantCIDR
+			if wantCIDR == "" {
+				wantCIDR = fake.peerings["peering-1"].Spec.CustomerVpc.GetCidr()
+			}
+			requireCIDRs(t, state, wantCIDR, tc.wantSent...)
 			if got := stringOf(t, stateAttr(t, state, "vpc_peering_state")); got != vpcPeeringStateActive {
 				t.Errorf("vpc_peering_state is %s, want ACTIVE", got)
 			}
@@ -565,39 +603,36 @@ func TestVPCPeeringCIDRAddedOutsideTerraformIsRemoved(t *testing.T) {
 	requireCIDRs(t, state, "10.0.0.0/16", "10.0.0.0/16")
 }
 
-// A change that cannot be an edit replaces the peering: a change to the deprecated cidr, and any
-// change of the CIDRs of a GCP peering, which the API cannot edit.
-func TestVPCPeeringCIDRsChangeReplaces(t *testing.T) {
-	gcp := func(infoAttrs map[string]interface{}) map[string]interface{} {
-		info := map[string]interface{}{"cloud": "GCP", "project": "gcp-project", "vpc_id": "app-network"}
-		for k, v := range infoAttrs {
-			info[k] = v
-		}
-		return map[string]interface{}{"name": "app-peer", "yugabytedb_vpc_id": "aeon-vpc", "application_vpc_info": info}
+// A change to the deprecated cidr fails the plan: the CIDRs change through cidrs.
+func TestVPCPeeringCIDRCannotChange(t *testing.T) {
+	h, _ := newPeeringHarness(t)
+	prior := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"}))
+	p := h.plan(testPeeringResource, prior, awsPeeringConfig(map[string]interface{}{"cidr": "10.2.0.0/16"}))
+	if !strings.Contains(diagText(p.diags), "cidr cannot change. Use cidrs.") {
+		t.Errorf("got %s, want the plan to fail", diagText(p.diags))
 	}
-	for name, tc := range map[string]struct {
-		from, to map[string]interface{}
-		// wantCIDR is the planned cidr.
-		wantCIDR string
-	}{
-		"cidr changed":      {awsPeeringConfig(map[string]interface{}{"cidr": "10.0.0.0/16"}), awsPeeringConfig(map[string]interface{}{"cidr": "10.2.0.0/16"}), "10.2.0.0/16"},
-		"GCP cidrs changed": {gcp(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}), gcp(map[string]interface{}{"cidrs": []string{"10.2.0.0/16"}}), "10.2.0.0/16"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			h, _ := newPeeringHarness(t)
-			prior := createPeering(t, h, tc.from)
-			p := h.plan(testPeeringResource, prior, tc.to)
-			if hasErrors(p.diags) {
-				t.Fatalf("plan: %s", diagText(p.diags))
-			}
-			if !p.requiresReplace {
-				t.Errorf("the plan does not replace the peering")
-			}
-			cidr := applicationVPCInfo(t, p.planned)["cidr"]
-			if !cidr.IsKnown() || stringOf(t, cidr) != tc.wantCIDR {
-				t.Errorf("cidr is planned as %v, want %q", cidr, tc.wantCIDR)
-			}
-		})
+}
+
+// A change to cidrs is an update on every cloud. On GCP the API refuses the edit: the apply fails
+// with its message, and the peering and the state do not change.
+func TestVPCPeeringGCPEditRefusedByAPI(t *testing.T) {
+	h, fake := newPeeringHarness(t)
+	prior := createPeering(t, h, gcpPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
+	config := gcpPeeringConfig(map[string]interface{}{"cidrs": []string{"10.2.0.0/16"}})
+
+	p := h.plan(testPeeringResource, prior, config)
+	if hasErrors(p.diags) || p.requiresReplace {
+		t.Fatalf("plan: replace %v, %s", p.requiresReplace, diagText(p.diags))
+	}
+	state, diags := h.apply(testPeeringResource, prior, config)
+	if !hasErrors(diags) || !strings.Contains(diagText(diags), "Only the CIDRs of an AWS VPC peering can be edited") {
+		t.Fatalf("got %s, want the API's error", diagText(diags))
+	}
+	if !state.Equal(prior) {
+		t.Errorf("the failed apply changed the state")
+	}
+	if _, ok := fake.peerings["peering-1"]; !ok || len(fake.peerings) != 1 {
+		t.Errorf("the apply replaced the peering")
 	}
 }
 
@@ -607,7 +642,7 @@ func TestVPCPeeringCIDRConfigErrors(t *testing.T) {
 		attrs map[string]interface{}
 		want  string
 	}{
-		"cidr and cidrs": {map[string]interface{}{"cidr": "10.0.0.0/16", "cidrs": []string{"10.0.0.0/16"}}, "cidrs"},
+		"cidr and cidrs": {map[string]interface{}{"cidr": "10.0.0.0/16", "cidrs": []string{"10.0.0.0/16"}}, "cidr is deprecated. Remove it and use cidrs."},
 		"no CIDR on AWS": {map[string]interface{}{}, "No Application VPC CIDR specified"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -619,91 +654,13 @@ func TestVPCPeeringCIDRConfigErrors(t *testing.T) {
 	}
 }
 
-// The attributes whose change replaces the peering come from the schema: every attribute a config
-// sets, other than cidr and cidrs.
-func TestVPCPeeringIdentityPathsFollowSchema(t *testing.T) {
-	var got []string
-	for _, p := range vpcPeeringIdentityPaths() {
-		got = append(got, strings.Join(p, "."))
-	}
-	want := []string{
-		"application_vpc_info.account_id",
-		"application_vpc_info.cloud",
-		"application_vpc_info.project",
-		"application_vpc_info.region",
-		"application_vpc_info.vpc_id",
-		"name",
-		"yugabytedb_vpc_id",
-	}
-	if !slices.Equal(got, want) {
-		t.Errorf("identity paths are %v, want %v", got, want)
-	}
-}
-
-// An update changes only the CIDRs. A change to any other attribute replaces the peering, so an
-// update that gets one anyway fails, and does not change the peering.
-func TestVPCPeeringUpdateRefusesOtherChanges(t *testing.T) {
-	h, fake := newPeeringHarness(t)
-	config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}})
-	state := createPeering(t, h, config)
-	writes := len(fake.writes())
-
-	other := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}, "vpc_id": "vpc-0def"})
-	p := h.plan(testPeeringResource, state, other)
-	resp, err := h.srv.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
-		TypeName:     testPeeringResource,
-		PriorState:   dynamic(t, h.resourceType(testPeeringResource), state),
-		PlannedState: dynamic(t, h.resourceType(testPeeringResource), p.planned),
-		Config:       dynamic(t, h.resourceType(testPeeringResource), tfObject(t, h.resourceType(testPeeringResource), other)),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !hasErrors(resp.Diagnostics) || !strings.Contains(diagText(resp.Diagnostics), "Only the CIDRs of a VPC peering can change in place") {
-		t.Errorf("got %s, want the update to fail", diagText(resp.Diagnostics))
-	}
-	if len(fake.writes()) != writes {
-		t.Errorf("the update changed the peering: %v", fake.writes()[writes:])
-	}
-}
-
-// More than one CIDR on GCP fails at plan time. One CIDR, or the deprecated cidr, still works.
-func TestVPCPeeringGCPAllowsOneCIDR(t *testing.T) {
+// A change to any attribute other than the CIDRs replaces the peering.
+func TestVPCPeeringOtherChangeReplaces(t *testing.T) {
 	h, _ := newPeeringHarness(t)
-	typ := h.resourceType(testPeeringResource)
-	gcp := func(infoAttrs map[string]interface{}) map[string]interface{} {
-		info := map[string]interface{}{"cloud": "GCP", "project": "gcp-project", "vpc_id": "app-network"}
-		for k, v := range infoAttrs {
-			info[k] = v
-		}
-		return map[string]interface{}{"name": "app-peer", "yugabytedb_vpc_id": "aeon-vpc", "application_vpc_info": info}
-	}
-	for name, tc := range map[string]struct {
-		attrs   map[string]interface{}
-		wantErr bool
-	}{
-		"two cidrs": {map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}}, true},
-		"one cidr":  {map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}, false},
-		"cidr":      {map[string]interface{}{"cidr": "10.0.0.0/16"}, false},
-		"no CIDR":   {map[string]interface{}{}, false},
-		"AWS, two":  {nil, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			config := gcp(tc.attrs)
-			if tc.attrs == nil {
-				config = awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}})
-			}
-			resp, err := h.srv.ValidateResourceConfig(context.Background(), &tfprotov6.ValidateResourceConfigRequest{
-				TypeName: testPeeringResource, Config: dynamic(t, typ, tfObject(t, typ, config)),
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			gotErr := strings.Contains(diagText(resp.Diagnostics), "Only one CIDR on GCP")
-			if gotErr != tc.wantErr {
-				t.Errorf("got %s, want the GCP error %v", diagText(resp.Diagnostics), tc.wantErr)
-			}
-		})
+	state := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
+	p := h.plan(testPeeringResource, state, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}, "vpc_id": "vpc-0def"}))
+	if hasErrors(p.diags) || !p.requiresReplace {
+		t.Errorf("plan: replace %v, %s; want a replace", p.requiresReplace, diagText(p.diags))
 	}
 }
 
@@ -747,30 +704,29 @@ func TestVPCPeeringFailedEditRetries(t *testing.T) {
 	if hasErrors(diags) {
 		t.Fatalf("retry: %s", diagText(diags))
 	}
-	if len(fake.edits) != 2 || !slices.Equal(fake.edits[1], []string{"10.0.0.0/16", "10.1.0.0/16"}) {
+	if len(fake.edits) != 2 || !slices.Equal(slices.Sorted(slices.Values(fake.edits[1])), []string{"10.0.0.0/16", "10.1.0.0/16"}) {
 		t.Errorf("the edits are %v, want the same CIDRs twice", fake.edits)
 	}
 	requireCIDRs(t, state, "10.0.0.0/16", "10.0.0.0/16", "10.1.0.0/16")
 	requireNoChange(t, h, h.read(testPeeringResource, state), config)
 }
 
-// A retry keeps the cidr the peering has, even when it is not the smallest CIDR, as after a
-// failed edit outside Terraform. The provider sends it first, so the API keeps it as cidr.
+// A retry keeps the cidr of the peering, whatever CIDR the API returns first after the edit.
 func TestVPCPeeringRetryKeepsCIDR(t *testing.T) {
 	h, fake := newPeeringHarness(t)
 	config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}})
 	state := createPeering(t, h, config)
+	cidr := cidrOf(t, state)
 	fake.editOutside("peering-1", openapiclient.PEERINGSTATEENUM_UPDATE_FAILED, "10.1.0.0/16", "10.0.0.0/16")
+	fake.reverseEdits = true
 	refreshed := h.read(testPeeringResource, state)
 
+	// apply also checks that the new state is what the plan said, which has the cidr of the state.
 	state, diags := h.apply(testPeeringResource, refreshed, config)
 	if hasErrors(diags) {
 		t.Fatalf("retry: %s", diagText(diags))
 	}
-	if got := fake.edits[len(fake.edits)-1]; !slices.Equal(got, []string{"10.1.0.0/16", "10.0.0.0/16"}) {
-		t.Errorf("the edit sent %v, want the cidr of the peering first", got)
-	}
-	requireCIDRs(t, state, "10.1.0.0/16", "10.0.0.0/16", "10.1.0.0/16")
+	requireCIDRs(t, state, cidr, "10.0.0.0/16", "10.1.0.0/16")
 }
 
 // The API's answers to an edit: a refusal fails the apply with the API's error and keeps the
@@ -781,7 +737,7 @@ func TestVPCPeeringEditAnswers(t *testing.T) {
 		// wantErr is in the error of the apply, or empty when the apply works.
 		wantErr string
 	}{
-		"flag off": {[]fakeEditReply{{status: http.StatusNotFound, detail: "Requested API not found"}}, "-replace"},
+		"flag off": {[]fakeEditReply{{status: http.StatusNotFound, detail: "Requested API not found"}}, "not enabled for this account"},
 		"older engine": {[]fakeEditReply{{status: http.StatusBadRequest, detail: "This peering was created with an older engine and cannot be edited."}},
 			"older engine"},
 		"busy cluster":     {[]fakeEditReply{{status: http.StatusConflict, detail: "Cluster is busy"}, {status: http.StatusConflict, detail: "Cluster is busy"}}, ""},
@@ -802,6 +758,9 @@ func TestVPCPeeringEditAnswers(t *testing.T) {
 			}
 			if !hasErrors(diags) || !strings.Contains(diagText(diags), tc.wantErr) {
 				t.Fatalf("got %s, want an error with %q", diagText(diags), tc.wantErr)
+			}
+			if strings.Contains(diagText(diags), "-replace") {
+				t.Errorf("the error tells the user to replace the peering: %s", diagText(diags))
 			}
 			if !state.Equal(prior) {
 				t.Errorf("the failed apply changed the state")
@@ -841,27 +800,4 @@ func TestVPCPeeringWaitsForOutsideEdit(t *testing.T) {
 			t.Errorf("the destroy deleted the peering while it was UPDATING")
 		}
 	})
-}
-
-func TestFirstCIDRFirst(t *testing.T) {
-	sorted := []string{"10.0.0.0/16", "10.1.0.0/16", "10.2.0.0/16"}
-	for name, tc := range map[string]struct {
-		cidr types.String
-		want []string
-	}{
-		"smallest":   {types.StringValue("10.0.0.0/16"), sorted},
-		"another":    {types.StringValue("10.2.0.0/16"), []string{"10.2.0.0/16", "10.0.0.0/16", "10.1.0.0/16"}},
-		"not in set": {types.StringValue("10.9.0.0/16"), sorted},
-		"unknown":    {types.StringUnknown(), sorted},
-		"null":       {types.StringNull(), sorted},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if got := firstCIDRFirst(sorted, tc.cidr); !slices.Equal(got, tc.want) {
-				t.Errorf("got %v, want %v", got, tc.want)
-			}
-		})
-	}
-	if !slices.Equal(sorted, []string{"10.0.0.0/16", "10.1.0.0/16", "10.2.0.0/16"}) {
-		t.Errorf("firstCIDRFirst changed its input: %v", sorted)
-	}
 }

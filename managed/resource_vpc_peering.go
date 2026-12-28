@@ -9,9 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
@@ -26,7 +24,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	//"github.com/hashicorp/terraform-plugin-log/tflog"
 	retry "github.com/sethvargo/go-retry"
@@ -89,23 +86,15 @@ func (r *resourceVPCPeering) Schema(_ context.Context, _ resource.SchemaRequest,
 						PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 					},
 					"cidr": schema.StringAttribute{
-						Description:        "One CIDR of the VPC in which the application is deployed: the first one the API returns. Use cidrs instead. Upgrade the provider before you edit the CIDRs of a peering outside Terraform: with an older provider, removing that CIDR outside Terraform makes the next plan replace the peering.",
-						DeprecationMessage: "Use cidrs instead. cidr is one CIDR of cidrs.",
+						Description:        "Deprecated. Use cidrs.",
+						DeprecationMessage: `Use cidrs instead: replace cidr = "X" with cidrs = ["X"]. This does not change the VPC peering.`,
 						Computed:           true,
 						Optional:           true,
-						Validators: []validator.String{
-							stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("cidrs")),
-						},
-						PlanModifiers: []planmodifier.String{
-							stringplanmodifier.RequiresReplaceIfConfigured(),
-							vpcPeeringCIDRPlanModifier{},
-						},
+						Validators:         []validator.String{vpcPeeringCIDRValidator{}},
+						PlanModifiers:      []planmodifier.String{vpcPeeringCIDRPlanModifier{}},
 					},
 					"cidrs": schema.SetAttribute{
-						Description: "The CIDRs of the VPC in which the application is deployed. Required for AWS, unless cidr is set. At most one on GCP. The order does not matter. " +
-							"On AWS, a change updates the VPC peering in place. A CIDR that you remove loses access at once, and its open connections break. On GCP, a change replaces the VPC peering. " +
-							"While cidrs is set, a CIDR added to the peering outside Terraform is removed by the next apply: add the CIDR to cidrs instead. " +
-							"Upgrade the provider before you edit the CIDRs of a peering outside Terraform: an older provider cannot read a peering while its CIDRs are being edited.",
+						Description: "The CIDRs of the VPC in which the application is deployed. Required for AWS. A change updates the VPC peering in place.",
 						ElementType: types.StringType,
 						Computed:    true,
 						Optional:    true,
@@ -113,7 +102,6 @@ func (r *resourceVPCPeering) Schema(_ context.Context, _ resource.SchemaRequest,
 							setvalidator.SizeAtLeast(1),
 							setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 						},
-						PlanModifiers: []planmodifier.Set{vpcPeeringCIDRsPlanModifier{}},
 					},
 				},
 			},
@@ -160,26 +148,6 @@ var (
 	// because a cluster that uses the peering is busy.
 	vpcPeeringBusyTimeout = 5 * time.Minute
 )
-
-var _ resource.ResourceWithValidateConfig = &resourceVPCPeering{}
-
-// ValidateConfig refuses more than one CIDR on GCP at plan time. Multiple CIDRs on a peering are an
-// AWS feature: GCP peering exchanges subnet routes by itself, and uses the CIDRs only to check for
-// overlap with the YugabyteDB Aeon VPC. One CIDR stays allowed, so a GCP config can move off the
-// deprecated cidr.
-func (r resourceVPCPeering) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	var cloud types.String
-	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("application_vpc_info").AtName("cloud"), &cloud)...)
-	_, cidrs := vpcPeeringCIDRsInConfig(ctx, req.Config, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() || cloud.IsNull() || cloud.IsUnknown() || cloud.ValueString() != "GCP" {
-		return
-	}
-	// An unknown set, or one with unknown elements, may still hold one CIDR: the API checks it then.
-	if values, ok := knownStrings(ctx, cidrs); ok && len(values) > 1 {
-		resp.Diagnostics.AddAttributeError(path.Root("application_vpc_info").AtName("cidrs"), "Only one CIDR on GCP",
-			"More than one CIDR on a VPC peering is supported only for AWS. Set at most one CIDR in cidrs for GCP.")
-	}
-}
 
 func getVPCPeeringPlan(ctx context.Context, plan tfsdk.Plan, vpcPeering *VPCPeering) diag.Diagnostics {
 	// NOTE: currently must manually fill out each attribute due to usage of Go structs
@@ -381,10 +349,6 @@ func resourceVPCPeeringRead(accountId string, projectId string, vpcPeeringId str
 	cidr := vpcPeeringResp.Data.Spec.CustomerVpc.GetCidr()
 	vpcPeering.ApplicationVPCInfo.CIDR = types.StringValue(cidr)
 	cidrs := vpcPeeringResp.Data.Spec.CustomerVpc.GetCidrs()
-	if len(cidrs) == 0 && cidr != "" {
-		// An apiserver older than the cidrs field returns only cidr.
-		cidrs = []string{cidr}
-	}
 	if len(cidrs) == 0 {
 		vpcPeering.ApplicationVPCInfo.CIDRs = types.SetNull(types.StringType)
 	} else {
@@ -405,8 +369,6 @@ func stringSet(values []string) types.Set {
 
 // setApplicationVPCCIDRs sets the CIDRs of the configuration on the spec: cidrs if it is
 // configured, else the deprecated cidr. It returns false when the configuration has neither.
-// cidrs is sent sorted, so the first CIDR, which the API returns as cidr, does not depend on the
-// order Terraform gives the set in.
 func setApplicationVPCCIDRs(ctx context.Context, info ApplicationVPCInfo, spec *openapiclient.CustomerVpcSpec, diags *diag.Diagnostics) bool {
 	if !info.CIDRs.IsNull() && !info.CIDRs.IsUnknown() {
 		var cidrs []string
@@ -414,7 +376,6 @@ func setApplicationVPCCIDRs(ctx context.Context, info ApplicationVPCInfo, spec *
 		if diags.HasError() {
 			return false
 		}
-		slices.Sort(cidrs)
 		spec.SetCidrs(cidrs)
 		return true
 	}
@@ -425,218 +386,66 @@ func setApplicationVPCCIDRs(ctx context.Context, info ApplicationVPCInfo, spec *
 	return false
 }
 
-// knownStrings returns the strings of a known, non-null set, sorted. It returns false when the set
-// or any of its elements is null or unknown.
-func knownStrings(ctx context.Context, s types.Set) ([]string, bool) {
-	if s.IsNull() || s.IsUnknown() {
-		return nil, false
+// keepCIDR sets the deprecated cidr of the peering to prior while the peering still has that CIDR.
+// The API returns the first CIDR of the peering as cidr, and that can change with any edit. Without
+// this, a config with cidr = "X" would plan a change to cidr after an edit outside Terraform.
+func keepCIDR(vpcPeering *VPCPeering, prior types.String) {
+	if prior.IsNull() || prior.IsUnknown() || vpcPeering.ApplicationVPCInfo.CIDRs.IsNull() {
+		return
 	}
-	var values []string
-	if diags := s.ElementsAs(ctx, &values, false); diags.HasError() {
-		return nil, false
+	for _, e := range vpcPeering.ApplicationVPCInfo.CIDRs.Elements() {
+		if e.Equal(prior) {
+			vpcPeering.ApplicationVPCInfo.CIDR = prior
+			return
+		}
 	}
-	slices.Sort(values)
-	return values, true
 }
 
-// vpcPeeringIdentityPaths are the attributes, other than cidr and cidrs, that a configuration sets:
-// each one the schema marks required or optional, as names from the root. Every change to one of
-// them replaces the peering. They come from the schema, so a new attribute is part of them.
-var vpcPeeringIdentityPaths = sync.OnceValue(func() [][]string {
-	var resp resource.SchemaResponse
-	(&resourceVPCPeering{}).Schema(context.Background(), resource.SchemaRequest{}, &resp)
-	var paths [][]string
-	var walk func(prefix []string, attrs map[string]schema.Attribute)
-	walk = func(prefix []string, attrs map[string]schema.Attribute) {
-		for name, a := range attrs {
-			p := append(slices.Clone(prefix), name)
-			if nested, ok := a.(schema.SingleNestedAttribute); ok {
-				walk(p, nested.Attributes)
-				continue
-			}
-			if (a.IsRequired() || a.IsOptional()) && name != "cidr" && name != "cidrs" {
-				paths = append(paths, p)
-			}
-		}
-	}
-	walk(nil, resp.Schema.Attributes)
-	slices.SortFunc(paths, func(a, b []string) int { return slices.Compare(a, b) })
-	return paths
-})
+// vpcPeeringCIDRValidator refuses the deprecated cidr together with cidrs.
+type vpcPeeringCIDRValidator struct{}
 
-// rawAt returns the value at the attribute names in v, or false if a step is missing, null or
-// unknown before the last name.
-func rawAt(v tftypes.Value, names []string) (tftypes.Value, bool) {
-	for _, name := range names {
-		var attrs map[string]tftypes.Value
-		if !v.IsKnown() || v.IsNull() || v.As(&attrs) != nil {
-			return tftypes.Value{}, false
-		}
-		next, ok := attrs[name]
-		if !ok {
-			return tftypes.Value{}, false
-		}
-		v = next
-	}
-	return v, true
+var _ validator.String = vpcPeeringCIDRValidator{}
+
+func (v vpcPeeringCIDRValidator) Description(_ context.Context) string {
+	return "cidr cannot be set together with cidrs."
 }
 
-// vpcPeeringIdentityChanged reports whether an attribute other than the CIDRs differs between the
-// plan and the state, or cannot be told yet. The peering is then replaced, and a computed CIDR value
-// from the state is wrong.
-func vpcPeeringIdentityChanged(plan tftypes.Value, state tftypes.Value) bool {
-	for _, p := range vpcPeeringIdentityPaths() {
-		planned, ok1 := rawAt(plan, p)
-		prior, ok2 := rawAt(state, p)
-		if !ok1 || !ok2 || !planned.IsFullyKnown() || !planned.Equal(prior) {
-			return true
-		}
-	}
-	return false
+func (v vpcPeeringCIDRValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
 }
 
-// vpcPeeringCIDRsInConfig returns the configured cidr and cidrs of application_vpc_info.
-func vpcPeeringCIDRsInConfig(ctx context.Context, config tfsdk.Config, diags *diag.Diagnostics) (types.String, types.Set) {
-	var cidr types.String
+func (v vpcPeeringCIDRValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() {
+		return
+	}
 	var cidrs types.Set
-	diags.Append(config.GetAttribute(ctx, path.Root("application_vpc_info").AtName("cidr"), &cidr)...)
-	diags.Append(config.GetAttribute(ctx, path.Root("application_vpc_info").AtName("cidrs"), &cidrs)...)
-	return cidr, cidrs
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, req.Path.ParentPath().AtName("cidrs"), &cidrs)...)
+	if !cidrs.IsNull() {
+		resp.Diagnostics.AddAttributeError(req.Path, "cidr is deprecated", "cidr is deprecated. Remove it and use cidrs.")
+	}
 }
 
-// vpcPeeringCIDRPlanModifier plans the deprecated cidr when the config does not set it. cidr is one
-// CIDR of cidrs: the first one the API returns. With cidrs configured, a peering that stays with the
-// same CIDRs keeps its cidr. A new peering gets the first CIDR in sorted order, as the provider sends
-// cidrs sorted. Without this, a config that moves from cidr = "X" to cidrs = ["X"] would show cidr
-// as known after apply.
+// vpcPeeringCIDRPlanModifier refuses a change to the deprecated cidr: the CIDRs change through
+// cidrs. A cidr that is not known at plan time is checked by Update.
 type vpcPeeringCIDRPlanModifier struct{}
 
 var _ planmodifier.String = vpcPeeringCIDRPlanModifier{}
 
 func (m vpcPeeringCIDRPlanModifier) Description(_ context.Context) string {
-	return "Plans cidr as a CIDR of cidrs, or keeps its state when neither is configured."
+	return "cidr cannot change."
 }
 
 func (m vpcPeeringCIDRPlanModifier) MarkdownDescription(ctx context.Context) string {
 	return m.Description(ctx)
 }
 
-func (m vpcPeeringCIDRPlanModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
-	if !req.ConfigValue.IsNull() || req.Plan.Raw.IsNull() {
+func (m vpcPeeringCIDRPlanModifier) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	_, cidrs := vpcPeeringCIDRsInConfig(ctx, req.Config, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
-		return
+	if !req.ConfigValue.Equal(req.StateValue) {
+		resp.Diagnostics.AddAttributeError(req.Path, "cidr cannot change", "cidr cannot change. Use cidrs.")
 	}
-	stays := !req.State.Raw.IsNull() && !req.StateValue.IsNull() && !req.StateValue.IsUnknown() &&
-		!vpcPeeringIdentityChanged(req.Plan.Raw, req.State.Raw)
-	if !cidrs.IsNull() {
-		values, ok := knownStrings(ctx, cidrs)
-		if !ok {
-			// Not known yet: cidr stays unknown.
-			return
-		}
-		if stays {
-			// The CIDRs of the peering before this plan. A state from an older provider has only cidr.
-			var priorCIDRs types.Set
-			resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("application_vpc_info").AtName("cidrs"), &priorCIDRs)...)
-			prior, priorKnown := knownStrings(ctx, priorCIDRs)
-			if !priorKnown {
-				prior, priorKnown = []string{req.StateValue.ValueString()}, true
-			}
-			if slices.Equal(prior, values) {
-				resp.PlanValue = req.StateValue
-				return
-			}
-		}
-		resp.PlanValue = types.StringValue(values[0])
-		return
-	}
-	// Neither is configured: an existing peering keeps its CIDR unless it is replaced.
-	if stays {
-		resp.PlanValue = req.StateValue
-	}
-}
-
-// vpcPeeringCIDRsPlanModifier plans cidrs, and replaces a GCP peering when its CIDRs change.
-//
-// On AWS a change to cidrs updates the peering in place. Only an AWS peering's CIDRs can be edited,
-// so on GCP a change replaces the peering. The order does not matter. A config that moves from
-// cidr = "X" to cidrs = ["X"] is no change, even against a state that an older provider wrote,
-// which has no cidrs. When cidrs is not configured, it is the configured cidr, or keeps its state.
-type vpcPeeringCIDRsPlanModifier struct{}
-
-var _ planmodifier.Set = vpcPeeringCIDRsPlanModifier{}
-
-func (m vpcPeeringCIDRsPlanModifier) Description(_ context.Context) string {
-	return "Updates an AWS VPC peering in place when its CIDRs change, and replaces a GCP one."
-}
-
-func (m vpcPeeringCIDRsPlanModifier) MarkdownDescription(ctx context.Context) string {
-	return m.Description(ctx)
-}
-
-func (m vpcPeeringCIDRsPlanModifier) PlanModifySet(ctx context.Context, req planmodifier.SetRequest, resp *planmodifier.SetResponse) {
-	if req.Plan.Raw.IsNull() {
-		return
-	}
-	cidr, cidrs := vpcPeeringCIDRsInConfig(ctx, req.Config, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	hasState := !req.State.Raw.IsNull()
-	var priorCIDR types.String
-	if hasState {
-		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("application_vpc_info").AtName("cidr"), &priorCIDR)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-	}
-	// The CIDRs of the peering before this plan. A state from an older provider has only cidr.
-	prior, priorKnown := knownStrings(ctx, req.StateValue)
-	if !priorKnown && !priorCIDR.IsNull() && !priorCIDR.IsUnknown() && priorCIDR.ValueString() != "" {
-		prior, priorKnown = []string{priorCIDR.ValueString()}, true
-	}
-
-	if !cidrs.IsNull() {
-		configured, ok := knownStrings(ctx, cidrs)
-		// A value not known yet may differ from the state, so it is a change too.
-		if hasState && (!ok || !priorKnown || !slices.Equal(configured, prior)) {
-			var cloud types.String
-			resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("application_vpc_info").AtName("cloud"), &cloud)...)
-			if cloud.ValueString() != "AWS" {
-				resp.RequiresReplace = true
-			}
-		}
-		return
-	}
-	if cidr.IsUnknown() {
-		if hasState {
-			resp.RequiresReplace = true
-		}
-		return
-	}
-
-	if !cidr.IsNull() && cidr.ValueString() != "" {
-		// The deprecated cidr is configured. A change to it replaces the peering.
-		if hasState && priorCIDR.Equal(cidr) && !vpcPeeringIdentityChanged(req.Plan.Raw, req.State.Raw) {
-			// The peering keeps the CIDRs it has, including ones added outside Terraform. A state
-			// from an older provider has no cidrs until the next refresh.
-			if !req.StateValue.IsNull() {
-				resp.PlanValue = req.StateValue
-			}
-			return
-		}
-		resp.PlanValue = stringSet([]string{cidr.ValueString()})
-		return
-	}
-
-	// Neither is configured: an existing peering keeps its CIDRs unless it is replaced.
-	if !hasState || req.StateValue.IsNull() || vpcPeeringIdentityChanged(req.Plan.Raw, req.State.Raw) {
-		return
-	}
-	resp.PlanValue = req.StateValue
 }
 
 // vpcPeeringStatePlanModifier plans ACTIVE for a peering whose last CIDR edit failed. The API then
@@ -656,8 +465,7 @@ func (m vpcPeeringStatePlanModifier) MarkdownDescription(ctx context.Context) st
 }
 
 func (m vpcPeeringStatePlanModifier) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.StateValue.ValueString() != vpcPeeringStateUpdateFailed ||
-		vpcPeeringIdentityChanged(req.Plan.Raw, req.State.Raw) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.StateValue.ValueString() != vpcPeeringStateUpdateFailed {
 		return
 	}
 	resp.PlanValue = types.StringValue(vpcPeeringStateActive)
@@ -679,18 +487,6 @@ func waitWhileVPCPeeringUpdating(ctx context.Context, apiClient *openapiclient.A
 		return nil
 	})
 	return vpcPeering, err
-}
-
-// firstCIDRFirst returns the sorted CIDRs with the planned cidr moved to the front. The API returns
-// the first CIDR it gets as cidr, so the peering then has the planned cidr. The plan keeps the cidr
-// of the state when the CIDRs do not change, as when a failed edit is retried, and that cidr need
-// not be the smallest CIDR.
-func firstCIDRFirst(sorted []string, cidr types.String) []string {
-	i := slices.Index(sorted, cidr.ValueString())
-	if cidr.IsNull() || cidr.IsUnknown() || i <= 0 {
-		return sorted
-	}
-	return append([]string{sorted[i]}, slices.Delete(slices.Clone(sorted), i, i+1)...)
 }
 
 // editVPCPeeringCIDRs asks the API to set the CIDRs of the peering. It retries while a cluster
@@ -716,9 +512,7 @@ func editVPCPeeringCIDRs(ctx context.Context, apiClient *openapiclient.APIClient
 			return nil
 		case status == http.StatusNotFound:
 			// The peering was read just before, so the edit API is not enabled for the account.
-			return errors.New("Editing the CIDRs of a VPC peering is not enabled for this account. " +
-				"To change the CIDRs, replace the peering: run terraform apply with -replace and the address of this resource.\n\n" +
-				getErrorMessage(response, err))
+			return errors.New("Editing the CIDRs of a VPC peering is not enabled for this account.\n\n" + getErrorMessage(response, err))
 		}
 		return errors.New(getErrorMessage(response, err))
 	})
@@ -728,12 +522,14 @@ func editVPCPeeringCIDRs(ctx context.Context, apiClient *openapiclient.APIClient
 func (r resourceVPCPeering) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state VPCPeering
 	getIDsFromVPCPeeringState(ctx, req.State, &state)
+	req.State.GetAttribute(ctx, path.Root("application_vpc_info").AtName("cidr"), &state.ApplicationVPCInfo.CIDR)
 
 	vpc, readOK, message := resourceVPCPeeringRead(state.AccountID.ValueString(), state.ProjectID.ValueString(), state.VPCPeeringID.ValueString(), r.p.client)
 	if !readOK {
 		resp.Diagnostics.AddError("Unable to read the state of the VPC peering", message)
 		return
 	}
+	keepCIDR(&vpc, state.ApplicationVPCInfo.CIDR)
 
 	if vpc.VPCPeeringState.ValueString() == vpcPeeringStateUpdateFailed {
 		resp.Diagnostics.AddWarning("The last CIDR edit of the VPC peering failed",
@@ -749,22 +545,29 @@ func (r resourceVPCPeering) Read(ctx context.Context, req resource.ReadRequest, 
 
 // Update vpc peering
 //
-// Only the CIDRs of a peering change in place: any other change replaces it. The update edits the
-// CIDRs and waits for the edit to finish. It edits them again after a failed edit, and does not
-// edit them when the peering already has them, as when a config moves from cidr = "X" to
-// cidrs = ["X"] against a state that an older provider wrote.
+// Only the CIDRs of a peering change in place: a change to any other attribute replaces it. The
+// update edits the CIDRs and waits for the edit to finish. It edits them again after a failed edit,
+// and does not edit them when the peering already has them, as when a config moves from cidr = "X"
+// to cidrs = ["X"] against a state that an older provider wrote. The API decides which peerings can
+// be edited, and the update fails with its message when it refuses.
 //
 // When the edit fails, the update fails and keeps the state it had. The next refresh then reads the
 // peering as UPDATE_FAILED, and the next plan retries the edit.
 func (r resourceVPCPeering) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	if vpcPeeringIdentityChanged(req.Plan.Raw, req.State.Raw) {
-		resp.Diagnostics.AddError("Unable to update VPC peering.", "Only the CIDRs of a VPC peering can change in place. A change to any other attribute replaces the peering.")
-		return
-	}
 	var plan, state VPCPeering
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	getIDsFromVPCPeeringState(ctx, req.State, &state)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("application_vpc_info").AtName("cidr"), &state.ApplicationVPCInfo.CIDR)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	// A cidr that was not known at plan time.
+	if cidr := plan.ApplicationVPCInfo.CIDR; !cidr.IsUnknown() && !cidr.IsNull() && !cidr.Equal(state.ApplicationVPCInfo.CIDR) {
+		resp.Diagnostics.AddAttributeError(path.Root("application_vpc_info").AtName("cidr"), "cidr cannot change", "cidr cannot change. Use cidrs.")
+		return
+	}
+	if plan.ApplicationVPCInfo.CIDRs.IsUnknown() || plan.ApplicationVPCInfo.CIDRs.IsNull() {
+		resp.Diagnostics.AddError("Unable to update VPC peering.", "The CIDRs of the VPC peering are not known.")
 		return
 	}
 	accountId := state.AccountID.ValueString()
@@ -779,18 +582,13 @@ func (r resourceVPCPeering) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 
-	planned, plannedKnown := knownStrings(ctx, plan.ApplicationVPCInfo.CIDRs)
-	if !plannedKnown {
-		resp.Diagnostics.AddError("Unable to update VPC peering.", "The CIDRs of the VPC peering are not known.")
-		return
-	}
-	actual, _ := knownStrings(ctx, current.ApplicationVPCInfo.CIDRs)
-	if !slices.Equal(planned, actual) || current.VPCPeeringState.ValueString() == vpcPeeringStateUpdateFailed {
-		if current.ApplicationVPCInfo.Cloud.ValueString() != "AWS" {
-			resp.Diagnostics.AddError("Unable to update VPC peering.", "Only the CIDRs of an AWS VPC peering can be edited.")
+	if !plan.ApplicationVPCInfo.CIDRs.Equal(current.ApplicationVPCInfo.CIDRs) || current.VPCPeeringState.ValueString() == vpcPeeringStateUpdateFailed {
+		var cidrs []string
+		resp.Diagnostics.Append(plan.ApplicationVPCInfo.CIDRs.ElementsAs(ctx, &cidrs, false)...)
+		if resp.Diagnostics.HasError() {
 			return
 		}
-		if err := editVPCPeeringCIDRs(ctx, apiClient, accountId, projectId, vpcPeeringId, firstCIDRFirst(planned, plan.ApplicationVPCInfo.CIDR)); err != nil {
+		if err := editVPCPeeringCIDRs(ctx, apiClient, accountId, projectId, vpcPeeringId, cidrs); err != nil {
 			resp.Diagnostics.AddError("Unable to edit the CIDRs of the VPC peering", err.Error())
 			return
 		}
@@ -808,6 +606,7 @@ func (r resourceVPCPeering) Update(ctx context.Context, req resource.UpdateReque
 		}
 	}
 
+	keepCIDR(&current, state.ApplicationVPCInfo.CIDR)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &current)...)
 }
 
