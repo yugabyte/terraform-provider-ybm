@@ -539,8 +539,12 @@ func (r resourceVPCPeering) Read(ctx context.Context, req resource.ReadRequest, 
 	keepCIDR(&vpc, state.ApplicationVPCInfo.CIDR)
 
 	if vpc.VPCPeeringState.ValueString() == vpcPeeringStateUpdateFailed {
+		retry := "The next apply retries it."
+		if !fflags.IsFeatureFlagEnabled(fflags.VPCPeeringUpdate) {
+			retry = "Set YBM_FF_VPC_PEERING_UPDATE=true and run terraform apply to retry it."
+		}
 		resp.Diagnostics.AddWarning("The last CIDR edit of the VPC peering failed",
-			fmt.Sprintf("The last edit of the CIDRs of VPC peering %s failed. The next apply retries it.", vpc.Name.ValueString()))
+			fmt.Sprintf("The last edit of the CIDRs of VPC peering %s failed. %s", vpc.Name.ValueString(), retry))
 	}
 
 	diags := resp.State.Set(ctx, &vpc)

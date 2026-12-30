@@ -860,6 +860,14 @@ func TestVPCPeeringEditNeedsFeatureFlag(t *testing.T) {
 		}
 
 		t.Setenv("YBM_FF_VPC_PEERING_UPDATE", "false")
+		typ := h.resourceType(testPeeringResource)
+		read, err := h.srv.ReadResource(context.Background(), &tfprotov6.ReadResourceRequest{TypeName: testPeeringResource, CurrentState: dynamic(t, typ, refreshed)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(diagText(read.Diagnostics), "Set YBM_FF_VPC_PEERING_UPDATE=true and run terraform apply to retry it.") {
+			t.Errorf("the refresh has %s, want a warning that names the flag", diagText(read.Diagnostics))
+		}
 		requireNoChange(t, h, refreshed, config)
 	})
 }

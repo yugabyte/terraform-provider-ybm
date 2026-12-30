@@ -21,7 +21,7 @@ description: |-
 2. Replace `cidr = "..."` with `cidrs = [...]`, and list every CIDR that the peering has.
 3. Run `terraform plan`. It shows no change.
 
-If `cidrs` leaves out a CIDR that the peering has, the next apply removes that CIDR from the peering, and the CIDR loses access at once.
+If `cidrs` leaves out a CIDR that the peering has, the next apply removes that CIDR from the peering, and the CIDR loses access at once. That apply edits the CIDRs, so without the VPC_PEERING_UPDATE feature flag it fails instead, and the peering does not change.
 
 ## Edit the CIDRs
 
