@@ -50,7 +50,7 @@ If `cidrs` leaves out a CIDR that the peering has, the next apply removes that C
 
 ## Edit the CIDRs
 
-Editing the CIDRs needs the VPC_PEERING_UPDATE feature flag: set `YBM_FF_VPC_PEERING_UPDATE=true`. Without it, an apply that changes `cidrs` in place fails before it calls the API, and a failed edit is not retried. A change that replaces the peering, such as a new `vpc_id`, still works.
+Editing the CIDRs needs the VPC_PEERING_UPDATE feature flag: set `YBM_FF_VPC_PEERING_UPDATE=true`. Without it, an apply that changes `cidrs` in place fails before it sends the edit, and a failed edit is not retried. A change that replaces the peering, such as a new `vpc_id`, still works.
 
 A change to `cidrs` edits the peering in place. The apply waits until the edit finishes. If the edit fails, the apply fails, and the next apply retries it. If the API refuses the edit, for example because editing CIDRs is not enabled for your account, the apply fails with the API's message, and the peering does not change.
 

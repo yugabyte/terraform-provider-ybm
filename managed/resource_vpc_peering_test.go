@@ -815,8 +815,8 @@ func enableCIDREdit(t *testing.T) {
 }
 
 // Without the VPC_PEERING_UPDATE feature flag, an edit of the CIDRs fails the apply before it
-// calls the API, and a failed edit is not retried. A change that replaces the peering needs no edit,
-// so it still works.
+// sends the edit, and a failed edit is not retried. A change that replaces the peering needs no
+// edit, so it still works.
 func TestVPCPeeringEditNeedsFeatureFlag(t *testing.T) {
 	t.Run("cidrs change", func(t *testing.T) {
 		h, fake := newPeeringHarness(t)
