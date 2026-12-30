@@ -103,7 +103,6 @@ func (r *resourceVPCPeering) Schema(_ context.Context, _ resource.SchemaRequest,
 							setvalidator.SizeAtLeast(1),
 							setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 						},
-						PlanModifiers: []planmodifier.Set{vpcPeeringCIDRsPlanModifier{}},
 					},
 				},
 			},
@@ -451,31 +450,9 @@ func (m vpcPeeringCIDRPlanModifier) PlanModifyString(_ context.Context, req plan
 }
 
 // vpcPeeringCIDRsEditDisabled is the error for an edit of the CIDRs while the VPC_PEERING_UPDATE
-// feature flag is off.
+// feature flag is off. Update checks the flag, not the plan: a plan that also replaces the peering
+// creates a new one with the new CIDRs, and needs no edit.
 const vpcPeeringCIDRsEditDisabled = "Editing the CIDRs of a VPC peering is gated by the VPC_PEERING_UPDATE feature flag. Set YBM_FF_VPC_PEERING_UPDATE=true to enable it."
-
-// vpcPeeringCIDRsPlanModifier refuses a change to cidrs while the VPC_PEERING_UPDATE feature flag
-// is off. A change that is not known at plan time is checked by Update.
-type vpcPeeringCIDRsPlanModifier struct{}
-
-var _ planmodifier.Set = vpcPeeringCIDRsPlanModifier{}
-
-func (m vpcPeeringCIDRsPlanModifier) Description(_ context.Context) string {
-	return "cidrs can change only with the VPC_PEERING_UPDATE feature flag."
-}
-
-func (m vpcPeeringCIDRsPlanModifier) MarkdownDescription(ctx context.Context) string {
-	return m.Description(ctx)
-}
-
-func (m vpcPeeringCIDRsPlanModifier) PlanModifySet(_ context.Context, req planmodifier.SetRequest, resp *planmodifier.SetResponse) {
-	if fflags.IsFeatureFlagEnabled(fflags.VPCPeeringUpdate) || req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.PlanValue.IsUnknown() || req.StateValue.IsNull() {
-		return
-	}
-	if !req.PlanValue.Equal(req.StateValue) {
-		resp.Diagnostics.AddAttributeError(req.Path, "Editing the CIDRs is disabled", vpcPeeringCIDRsEditDisabled)
-	}
-}
 
 // vpcPeeringStatePlanModifier plans ACTIVE for a peering whose last CIDR edit failed. The API then
 // already returns the CIDRs of the failed edit, so the config and the state agree, and without this

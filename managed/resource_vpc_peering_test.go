@@ -814,22 +814,37 @@ func enableCIDREdit(t *testing.T) {
 	t.Setenv("YBM_FF_VPC_PEERING_UPDATE", "true")
 }
 
-// Without the VPC_PEERING_UPDATE feature flag, a change to cidrs fails the plan, a failed edit is
-// not retried, and an edit that reaches the apply fails before it calls the API. A config with the
-// CIDRs the peering already has still plans no change.
+// Without the VPC_PEERING_UPDATE feature flag, an edit of the CIDRs fails the apply before it
+// calls the API, and a failed edit is not retried. A change that replaces the peering needs no edit,
+// so it still works.
 func TestVPCPeeringEditNeedsFeatureFlag(t *testing.T) {
 	t.Run("cidrs change", func(t *testing.T) {
 		h, fake := newPeeringHarness(t)
 		prior := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
 		config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}})
-		p := h.plan(testPeeringResource, prior, config)
-		if !strings.Contains(diagText(p.diags), "YBM_FF_VPC_PEERING_UPDATE=true") {
-			t.Errorf("got %s, want the plan to fail", diagText(p.diags))
+		state, diags := h.apply(testPeeringResource, prior, config)
+		if !strings.Contains(diagText(diags), "YBM_FF_VPC_PEERING_UPDATE=true") {
+			t.Errorf("got %s, want the apply to fail", diagText(diags))
 		}
 		if len(fake.edits) != 0 {
 			t.Errorf("the edits are %v, want none", fake.edits)
 		}
-		requireNoChange(t, h, prior, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
+		if !state.Equal(prior) {
+			t.Errorf("the failed apply changed the state:\nprior %v\nnew   %v", prior, state)
+		}
+	})
+
+	t.Run("replace", func(t *testing.T) {
+		h, fake := newPeeringHarness(t)
+		prior := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
+		config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.1.0.0/16"}, "vpc_id": "vpc-0def"})
+		p := h.plan(testPeeringResource, prior, config)
+		if hasErrors(p.diags) || !p.requiresReplace {
+			t.Errorf("plan: replace %v, %s; want a replace", p.requiresReplace, diagText(p.diags))
+		}
+		if len(fake.edits) != 0 {
+			t.Errorf("the edits are %v, want none", fake.edits)
+		}
 	})
 
 	t.Run("failed edit", func(t *testing.T) {
@@ -846,32 +861,5 @@ func TestVPCPeeringEditNeedsFeatureFlag(t *testing.T) {
 
 		t.Setenv("YBM_FF_VPC_PEERING_UPDATE", "false")
 		requireNoChange(t, h, refreshed, config)
-	})
-
-	t.Run("apply", func(t *testing.T) {
-		enableCIDREdit(t)
-		h, fake := newPeeringHarness(t)
-		prior := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
-		config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}})
-		p := h.plan(testPeeringResource, prior, config)
-		if hasErrors(p.diags) {
-			t.Fatalf("plan: %s", diagText(p.diags))
-		}
-
-		t.Setenv("YBM_FF_VPC_PEERING_UPDATE", "false")
-		typ := h.resourceType(testPeeringResource)
-		resp, err := h.srv.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
-			TypeName: testPeeringResource, PriorState: dynamic(t, typ, prior), PlannedState: dynamic(t, typ, p.planned),
-			Config: dynamic(t, typ, tfObject(t, typ, config)), PlannedPrivate: p.private,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(diagText(resp.Diagnostics), "YBM_FF_VPC_PEERING_UPDATE=true") {
-			t.Errorf("got %s, want the apply to fail", diagText(resp.Diagnostics))
-		}
-		if len(fake.edits) != 0 {
-			t.Errorf("the edits are %v, want none", fake.edits)
-		}
 	})
 }
