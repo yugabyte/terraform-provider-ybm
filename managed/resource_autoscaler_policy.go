@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -24,27 +23,11 @@ import (
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
 
-func autoscalerMetadataSchemaAttributes() map[string]schema.Attribute {
-	return map[string]schema.Attribute{
-		"id": schema.StringAttribute{
-			Description: "Entity ID.",
-			Computed:    true,
-		},
-		"created_at": schema.StringAttribute{
-			Description: "Timestamp when the entity was created (UTC).",
-			Computed:    true,
-		},
-		"updated_at": schema.StringAttribute{
-			Description: "Timestamp when the entity was last updated (UTC).",
-			Computed:    true,
-		},
-	}
-}
-
 func (r *resourceAutoscalerPolicy) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: `The resource to manage an autoscaler policy for a YugabyteDB Aeon cluster region.
-Each resource corresponds to one policy for a specific cluster, region, and cluster type (PRIMARY or READ_REPLICA).
+Each resource corresponds to the policy of one region of a cluster. Only PRIMARY policies are supported; read replicas cannot have one.
+Autoscaling is supported for paid, single-region synchronous clusters with ZONE or NODE fault tolerance, and the region's current node count must be within [min, max].
 Requires the AUTOSCALING feature flag (YBM_FF_AUTOSCALING=true).
 When status is ACTIVE, set ignore_num_nodes_changes = true on the matching ybm_cluster cluster_region_info entry to prevent Terraform drift from autoscaler-driven node count changes.`,
 		Attributes: map[string]schema.Attribute{
@@ -77,22 +60,22 @@ When status is ACTIVE, set ignore_num_nodes_changes = true on the matching ybm_c
 				},
 			},
 			"type": schema.StringAttribute{
-				Description: "Cluster type: PRIMARY or READ_REPLICA.",
+				Description: "Cluster type. Only PRIMARY is supported.",
 				Required:    true,
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
 			},
 			"scalable_resource": schema.StringAttribute{
-				Description: "Resource type that can be scaled: NODE or CPU.",
+				Description: "Resource type that can be scaled. Only NODE is supported.",
 				Required:    true,
 			},
 			"min": schema.Int64Attribute{
-				Description: "Minimum number of scalable resources.",
+				Description: "Minimum number of nodes. Must be less than max and at least the replication factor. With ZONE fault tolerance, it must be a multiple of the replication factor.",
 				Required:    true,
 			},
 			"max": schema.Int64Attribute{
-				Description: "Maximum number of scalable resources.",
+				Description: "Maximum number of nodes. Must not exceed the account's node limit. With ZONE fault tolerance, it must be a multiple of the replication factor. For every rule, max must be at least min + delta and the region's current node count + delta.",
 				Required:    true,
 			},
 			"scale_in_cooldown_period_minutes": schema.Int64Attribute{
@@ -125,7 +108,7 @@ When status is ACTIVE, set ignore_num_nodes_changes = true on the matching ybm_c
 							Required:    true,
 						},
 						"clause": schema.StringAttribute{
-							Description: "Logical operator for combining scaling rules: AND or OR.",
+							Description: "Logical operator for combining scaling rules: OR for SCALE_OUT, AND for SCALE_IN.",
 							Required:    true,
 						},
 						"rules": schema.ListNestedAttribute{
@@ -146,11 +129,11 @@ When status is ACTIVE, set ignore_num_nodes_changes = true on the matching ybm_c
 										Required:    true,
 									},
 									"value": schema.Float64Attribute{
-										Description: "Threshold value for the metric.",
+										Description: "Threshold value for the metric. Must be at least 1.",
 										Required:    true,
 									},
 									"evaluation_window": schema.StringAttribute{
-										Description: "Duration over which the metric is evaluated (for example, 5m).",
+										Description: "Duration in minutes over which the metric is evaluated, for example 5m. Must not exceed the maximum evaluation window allowed by YugabyteDB Aeon.",
 										Required:    true,
 									},
 									"scaling_action": schema.SingleNestedAttribute{
@@ -158,23 +141,13 @@ When status is ACTIVE, set ignore_num_nodes_changes = true on the matching ybm_c
 										Required:    true,
 										Attributes: map[string]schema.Attribute{
 											"delta": schema.Int64Attribute{
-												Description: "Number of nodes to scale in or out.",
+												Description: "Number of nodes to scale in or out. Must be at least 1 and less than max. With ZONE fault tolerance, it must be a multiple of the replication factor.",
 												Required:    true,
 											},
 										},
 									},
-									"metadata": schema.SingleNestedAttribute{
-										Description: "Metadata for the scaling rule.",
-										Computed:    true,
-										Attributes:  autoscalerMetadataSchemaAttributes(),
-									},
 								},
 							},
-						},
-						"metadata": schema.SingleNestedAttribute{
-							Description: "Metadata for the direction-specific scaling policy.",
-							Computed:    true,
-							Attributes:  autoscalerMetadataSchemaAttributes(),
 						},
 					},
 				},
@@ -278,64 +251,11 @@ func getAutoscalerPolicyState(ctx context.Context, state tfsdk.State, policy *Au
 	state.GetAttribute(ctx, path.Root("updated_at"), &policy.UpdatedAt)
 }
 
-// Plan-only structs use types that can hold Unknown for computed nested fields.
-// Decoding Unknown metadata into *AutoscalerMetadata fails with "unhandled unknown value".
-type autoscalerPolicyPlanConfig struct {
-	ClusterID                            types.String                 `tfsdk:"cluster_id"`
-	Region                               types.String                 `tfsdk:"region"`
-	Type                                 types.String                 `tfsdk:"type"`
-	ScalableResource                     types.String                 `tfsdk:"scalable_resource"`
-	Min                                  types.Int64                  `tfsdk:"min"`
-	Max                                  types.Int64                  `tfsdk:"max"`
-	ScaleInCooldownPeriodMinutes         types.Int64                  `tfsdk:"scale_in_cooldown_period_minutes"`
-	ScaleOutCooldownPeriodMinutes        types.Int64                  `tfsdk:"scale_out_cooldown_period_minutes"`
-	PostMaintenanceCooldownPeriodMinutes types.Int64                  `tfsdk:"post_maintenance_cooldown_period_minutes"`
-	Status                               types.String                 `tfsdk:"status"`
-	PolicyRules                          []autoscalerPolicyRuleConfig `tfsdk:"policy_rules"`
-}
-
-type autoscalerPolicyRuleConfig struct {
-	ScalingType types.String                  `tfsdk:"scaling_type"`
-	Clause      types.String                  `tfsdk:"clause"`
-	Rules       []autoscalerScalingRuleConfig `tfsdk:"rules"`
-	Metadata    types.Object                  `tfsdk:"metadata"`
-}
-
-type autoscalerScalingRuleConfig struct {
-	Name             types.String                   `tfsdk:"name"`
-	Resource         types.String                   `tfsdk:"resource"`
-	Condition        types.String                   `tfsdk:"condition"`
-	Value            types.Float64                  `tfsdk:"value"`
-	EvaluationWindow types.String                   `tfsdk:"evaluation_window"`
-	ScalingAction    *autoscalerScalingActionConfig `tfsdk:"scaling_action"`
-	Metadata         types.Object                   `tfsdk:"metadata"`
-}
-
-type autoscalerScalingActionConfig struct {
-	Delta types.Int64 `tfsdk:"delta"`
-}
-
-func getAutoscalerPolicyPlan(ctx context.Context, plan tfsdk.Plan, config *autoscalerPolicyPlanConfig) diag.Diagnostics {
-	var diags diag.Diagnostics
-	diags.Append(plan.GetAttribute(ctx, path.Root("cluster_id"), &config.ClusterID)...)
-	diags.Append(plan.GetAttribute(ctx, path.Root("region"), &config.Region)...)
-	diags.Append(plan.GetAttribute(ctx, path.Root("type"), &config.Type)...)
-	diags.Append(plan.GetAttribute(ctx, path.Root("scalable_resource"), &config.ScalableResource)...)
-	diags.Append(plan.GetAttribute(ctx, path.Root("min"), &config.Min)...)
-	diags.Append(plan.GetAttribute(ctx, path.Root("max"), &config.Max)...)
-	diags.Append(plan.GetAttribute(ctx, path.Root("scale_in_cooldown_period_minutes"), &config.ScaleInCooldownPeriodMinutes)...)
-	diags.Append(plan.GetAttribute(ctx, path.Root("scale_out_cooldown_period_minutes"), &config.ScaleOutCooldownPeriodMinutes)...)
-	diags.Append(plan.GetAttribute(ctx, path.Root("post_maintenance_cooldown_period_minutes"), &config.PostMaintenanceCooldownPeriodMinutes)...)
-	diags.Append(plan.GetAttribute(ctx, path.Root("status"), &config.Status)...)
-	diags.Append(plan.GetAttribute(ctx, path.Root("policy_rules"), &config.PolicyRules)...)
-	return diags
-}
-
 func autoscalerStatusSpecified(status types.String) bool {
 	return !status.IsUnknown() && !status.IsNull() && status.ValueString() != ""
 }
 
-func buildPolicyRulesSpec(rules []autoscalerPolicyRuleConfig) []openapiclient.AutoscalerClusterRegionPolicySpec {
+func buildPolicyRulesSpec(rules []AutoscalerPolicyRule) []openapiclient.AutoscalerClusterRegionPolicySpec {
 	policyRules := make([]openapiclient.AutoscalerClusterRegionPolicySpec, 0, len(rules))
 	for _, policyRule := range rules {
 		scalingRules := make([]openapiclient.AutoscalerClusterRegionPolicyScalingRuleSpec, 0, len(policyRule.Rules))
@@ -365,7 +285,7 @@ func buildPolicyRulesSpec(rules []autoscalerPolicyRuleConfig) []openapiclient.Au
 	return policyRules
 }
 
-func buildCreateAutoscalerPolicyRequestSpec(config autoscalerPolicyPlanConfig) openapiclient.CreateAutoscalerPolicyRequestSpec {
+func buildCreateAutoscalerPolicyRequestSpec(config AutoscalerPolicy) openapiclient.CreateAutoscalerPolicyRequestSpec {
 	spec := openapiclient.NewCreateAutoscalerPolicyRequestSpec(
 		openapiclient.AutoscalerScalingDimensionEnum(config.ScalableResource.ValueString()),
 		int32(config.Min.ValueInt64()),
@@ -381,7 +301,7 @@ func buildCreateAutoscalerPolicyRequestSpec(config autoscalerPolicyPlanConfig) o
 	return *spec
 }
 
-func buildUpdateAutoscalerPolicyRequestSpec(config autoscalerPolicyPlanConfig, fallbackStatus string) openapiclient.UpdateAutoscalerPolicyRequestSpec {
+func buildUpdateAutoscalerPolicyRequestSpec(config AutoscalerPolicy, fallbackStatus string) openapiclient.UpdateAutoscalerPolicyRequestSpec {
 	status := fallbackStatus
 	if autoscalerStatusSpecified(config.Status) {
 		status = config.Status.ValueString()
@@ -396,14 +316,6 @@ func buildUpdateAutoscalerPolicyRequestSpec(config autoscalerPolicyPlanConfig, f
 		openapiclient.AutoscalerPolicyStatusEnum(status),
 		buildPolicyRulesSpec(config.PolicyRules),
 	)
-}
-
-func mapAutoscalerMetadata(metadata openapiclient.AutoscalerMetadata) *AutoscalerMetadata {
-	return &AutoscalerMetadata{
-		ID:        types.StringValue(metadata.GetId()),
-		CreatedAt: types.StringValue(metadata.GetCreatedAt().UTC().Format(time.RFC3339)),
-		UpdatedAt: types.StringValue(metadata.GetUpdatedAt().UTC().Format(time.RFC3339)),
-	}
 }
 
 func mapAutoscalerPolicyFromResponse(
@@ -430,7 +342,6 @@ func mapAutoscalerPolicyFromResponse(
 		tfRules := make([]AutoscalerScalingRule, 0, len(policyRule.GetRules()))
 		for _, rule := range policyRule.GetRules() {
 			scalingAction := rule.GetScalingAction()
-			ruleMetadata := rule.GetMetadata()
 			tfRules = append(tfRules, AutoscalerScalingRule{
 				Name:             types.StringValue(rule.GetName()),
 				Resource:         types.StringValue(rule.GetResource()),
@@ -440,16 +351,13 @@ func mapAutoscalerPolicyFromResponse(
 				ScalingAction: &AutoscalerScalingAction{
 					Delta: types.Int64Value(int64(scalingAction.GetDelta())),
 				},
-				Metadata: mapAutoscalerMetadata(ruleMetadata),
 			})
 		}
 
-		policyRuleMetadata := policyRule.GetMetadata()
 		policyRules = append(policyRules, AutoscalerPolicyRule{
 			ScalingType: types.StringValue(string(policyRule.GetScalingType())),
 			Clause:      types.StringValue(policyRule.GetClause()),
 			Rules:       tfRules,
-			Metadata:    mapAutoscalerMetadata(policyRuleMetadata),
 		})
 	}
 
@@ -515,8 +423,8 @@ func (r resourceAutoscalerPolicy) Create(ctx context.Context, req resource.Creat
 		return
 	}
 
-	var config autoscalerPolicyPlanConfig
-	resp.Diagnostics.Append(getAutoscalerPolicyPlan(ctx, req.Plan, &config)...)
+	var config AutoscalerPolicy
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -597,8 +505,8 @@ func (r resourceAutoscalerPolicy) Update(ctx context.Context, req resource.Updat
 		return
 	}
 
-	var config autoscalerPolicyPlanConfig
-	resp.Diagnostics.Append(getAutoscalerPolicyPlan(ctx, req.Plan, &config)...)
+	var config AutoscalerPolicy
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}

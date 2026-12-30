@@ -304,6 +304,7 @@ type ApplicationVPCInfo struct {
 	Region    types.String `tfsdk:"region"`
 	VPCID     types.String `tfsdk:"vpc_id"`
 	CIDR      types.String `tfsdk:"cidr"`
+	CIDRs     types.Set    `tfsdk:"cidrs"`
 }
 
 type User struct {
@@ -577,12 +578,6 @@ type PitrClone struct {
 	State             types.String `tfsdk:"state"`
 }
 
-type AutoscalerMetadata struct {
-	ID        types.String `tfsdk:"id"`
-	CreatedAt types.String `tfsdk:"created_at"`
-	UpdatedAt types.String `tfsdk:"updated_at"`
-}
-
 type AutoscalerPolicy struct {
 	AccountID                            types.String           `tfsdk:"account_id"`
 	ProjectID                            types.String           `tfsdk:"project_id"`
@@ -606,7 +601,6 @@ type AutoscalerPolicyRule struct {
 	ScalingType types.String            `tfsdk:"scaling_type"`
 	Clause      types.String            `tfsdk:"clause"`
 	Rules       []AutoscalerScalingRule `tfsdk:"rules"`
-	Metadata    *AutoscalerMetadata     `tfsdk:"metadata"`
 }
 
 type AutoscalerScalingRule struct {
@@ -616,7 +610,6 @@ type AutoscalerScalingRule struct {
 	Value            types.Float64            `tfsdk:"value"`
 	EvaluationWindow types.String             `tfsdk:"evaluation_window"`
 	ScalingAction    *AutoscalerScalingAction `tfsdk:"scaling_action"`
-	Metadata         *AutoscalerMetadata      `tfsdk:"metadata"`
 }
 
 type AutoscalerScalingAction struct {

@@ -5,12 +5,9 @@
 package managed
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/path"
-	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/yugabyte/terraform-provider-ybm/managed/util"
 )
@@ -105,37 +102,6 @@ func settleReadReplicaDiskIops(diags *diag.Diagnostics, planned, actual []ReadRe
 		region := replica.Region.ValueString()
 		if p, ok := plannedIops[region]; ok {
 			actual[i].NodeConfig.DiskIops = settleDiskIops(diags, replica.CloudType.ValueString(), region, p, replica.NodeConfig.DiskIops)
-		}
-	}
-}
-
-// planReadReplicaDiskIops makes disk_iops unknown for the GCP and Azure read replicas that do not
-// configure it, when the plan changes something. The schema's plan modifier fills in the prior
-// value at the same list index instead, which is wrong once the API reports IOPS: adding a region
-// in front of another would request the other region's IOPS for it, and a resize can give a node
-// with no IOPS a disk that has them. An unknown value is not sent, so each region keeps its own.
-func planReadReplicaDiskIops(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() || req.Plan.Raw.Equal(req.State.Raw) {
-		return
-	}
-	var replicas types.List
-	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("read_replicas_info"), &replicas)...)
-	if resp.Diagnostics.HasError() || replicas.IsNull() || replicas.IsUnknown() {
-		return
-	}
-	for i := range replicas.Elements() {
-		replica := path.Root("read_replicas_info").AtListIndex(i)
-		iops := replica.AtName("node_config").AtName("disk_iops")
-		var cloud types.String
-		var configured, planned types.Int64
-		resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, replica.AtName("cloud_type"), &cloud)...)
-		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, iops, &configured)...)
-		resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, iops, &planned)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		if isGcpOrAzure(cloud.ValueString()) && configured.IsNull() && !planned.IsNull() && !planned.IsUnknown() {
-			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, iops, types.Int64Unknown())...)
 		}
 	}
 }

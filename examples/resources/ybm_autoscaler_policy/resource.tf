@@ -1,6 +1,7 @@
 # Autoscaler policy for a primary cluster region.
-# Create a separate ybm_autoscaler_policy for each region or READ_REPLICA
-# that requires its own autoscaling policy.
+# Only PRIMARY policies are supported. Min, max and each rule's delta must be
+# multiples of the replication factor for ZONE fault tolerance, SCALE_OUT rules
+# use clause OR and SCALE_IN rules use clause AND.
 #
 # Set status = "ACTIVE" to enable autoscaling, or "INACTIVE" to disable it.
 #
