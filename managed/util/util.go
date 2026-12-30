@@ -5,6 +5,7 @@
 package util
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -29,14 +30,33 @@ func IsDiskSizeValid(clusterTier string, diskSize int64) bool {
 	return true
 }
 
+const (
+	diskIopsStep = 1000
+	minDiskIops  = 3000
+)
+
+// maxDiskIops is the most disk IOPS each cloud's disks allow. Lower limits that depend on the disk
+// size, vCPUs, disk type and region are left to the API, which can change them.
+var maxDiskIops = map[string]int64{
+	"AWS":   16000,  // gp3
+	"GCP":   160000, // Hyperdisk Balanced
+	"AZURE": 80000,  // Premium SSD v2
+}
+
 func IsDiskIopsValid(cloudType string, clusterTier string, diskIops int64) (bool, string) {
 	err := ""
 	if cloudType != "AWS" {
-		if diskIops != 0 {
-			err = "Custom Disk IOPS is only supported for AWS"
+		if diskIops == 0 {
+			return true, err // diskIops = 0 is a default value in stateFile for cloud != AWS
+		}
+		if _, ok := maxDiskIops[cloudType]; !ok {
+			err = "Custom Disk IOPS is only supported for AWS, GCP and AZURE"
 			return false, err
 		}
-		return true, err // diskIops = 0 is a default value in stateFile for cloud != AWS
+		if clusterTier != "PAID" {
+			err = "Custom Disk IOPS is only supported for PAID tier"
+			return false, err
+		}
 	}
 
 	if clusterTier != "PAID" {
@@ -45,12 +65,12 @@ func IsDiskIopsValid(cloudType string, clusterTier string, diskIops int64) (bool
 			return false, err
 		}
 	} else {
-		if diskIops%1000 != 0 {
-			err = "Disk IOPS must be a multiple of 1000"
+		if diskIops%diskIopsStep != 0 {
+			err = fmt.Sprintf("Disk IOPS must be a multiple of %d", diskIopsStep)
 			return false, err
 		}
-		if diskIops < 3000 || diskIops > 16000 {
-			err = "Disk IOPS must be between 3000 and 16000 (inclusive)"
+		if maxIops := maxDiskIops[cloudType]; diskIops < minDiskIops || diskIops > maxIops {
+			err = fmt.Sprintf("Disk IOPS must be between %d and %d (inclusive)", minDiskIops, maxIops)
 			return false, err
 		}
 	}

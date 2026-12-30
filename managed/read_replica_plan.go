@@ -67,6 +67,10 @@ func planReadReplicasByRegion(ctx context.Context, req resource.ModifyPlanReques
 		}
 		keep(at.AtName("multi_zone"), replica.MultiZone)
 		keep(at.AtName("endpoint"), replica.Endpoint)
-		keep(at.AtName("node_config").AtName("disk_iops"), replica.NodeConfig.DiskIops)
+		// On GCP and Azure a resize can give a node with no IOPS a disk that has them. An unknown value
+		// is not sent, so the region keeps its own.
+		if !isGcpOrAzure(replica.CloudType.ValueString()) {
+			keep(at.AtName("node_config").AtName("disk_iops"), replica.NodeConfig.DiskIops)
+		}
 	}
 }

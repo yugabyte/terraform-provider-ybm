@@ -105,8 +105,9 @@ func (r *resourceReadReplicas) Schema(_ context.Context, _ resource.SchemaReques
 									Required: true,
 								},
 								"disk_iops": schema.Int64Attribute{
-									Optional: true,
-									Computed: true,
+									Description: "The disk IOPS of each node. Can be set on AWS read replicas, on GCP read replicas whose nodes use Hyperdisk Balanced disks, and on Azure read replicas whose nodes use Premium SSD v2 disks. Must be a multiple of 1000 and at least 3000. The maximum depends on the cloud, disk size and number of vCPUs. If unset, YugabyteDB Aeon chooses the value. 0 when the disk type has no configurable IOPS.",
+									Optional:    true,
+									Computed:    true,
 								},
 							},
 						},
@@ -147,27 +148,35 @@ func (r *resourceReadReplicas) ModifyPlan(ctx context.Context, req resource.Modi
 	planReadReplicasByRegion(ctx, req, resp)
 }
 
+// resolveReadReplicaClouds gives the read replicas that do not configure a cloud the one of the
+// primary cluster. It returns why it could not, or "".
+func resolveReadReplicaClouds(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, projectId string, plan *ReadReplicas) string {
+	primaryCloud := ""
+	for i, readReplica := range plan.ReadReplicasInfo {
+		if readReplica.CloudType.ValueString() != "" {
+			continue
+		}
+		if primaryCloud == "" {
+			var message string
+			if primaryCloud, message = getClusterCloud(ctx, accountId, projectId, plan.PrimaryClusterID.ValueString(), apiClient); message != "" {
+				return message
+			}
+		}
+		plan.ReadReplicasInfo[i].CloudType = types.StringValue(primaryCloud)
+	}
+	return ""
+}
+
+// createReadReplicasSpec needs the clouds that resolveReadReplicaClouds sets.
 func createReadReplicasSpec(ctx context.Context, apiClient *openapiclient.APIClient, accountId string, projectId string, plan ReadReplicas) (readReplicasSpec []openapiclient.ReadReplicaSpec, readReplicaSpecOK bool, errorMessage string) {
 
 	readReplicasInfo := plan.ReadReplicasInfo
 	// Default tier "PAID" used for read replica. Tier is used to get memory from cpu cores using instance types.
 	tier := "PAID"
 
-	// The cloud of the primary cluster, looked up when a read replica does not configure one.
-	primaryCloud := ""
-
 	for _, readReplica := range readReplicasInfo {
 
 		cloud := readReplica.CloudType.ValueString()
-		if cloud == "" {
-			if primaryCloud == "" {
-				var message string
-				if primaryCloud, message = getClusterCloud(ctx, accountId, projectId, plan.PrimaryClusterID.ValueString(), apiClient); message != "" {
-					return nil, false, message
-				}
-			}
-			cloud = primaryCloud
-		}
 		region := readReplica.Region.ValueString()
 		numCores := int32(readReplica.NodeConfig.NumCores.ValueInt64())
 		memoryMb, memoryOK, message := getMemoryFromInstanceType(ctx, apiClient, accountId, cloud, tier, region, numCores)
@@ -292,6 +301,15 @@ func (r resourceReadReplicas) Create(ctx context.Context, req resource.CreateReq
 
 	clusterId := plan.PrimaryClusterID.ValueString()
 
+	if message := resolveReadReplicaClouds(ctx, apiClient, accountId, projectId, &plan); message != "" {
+		resp.Diagnostics.AddError("Unable to create read replicas spec", message)
+		return
+	}
+	resp.Diagnostics.Append(checkReadReplicaDiskIops(plan.ReadReplicasInfo, nil)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	readReplicasSpec, readReplicasOK, message := createReadReplicasSpec(ctx, apiClient, accountId, projectId, plan)
 	if !readReplicasOK {
 		resp.Diagnostics.AddError("Unable to create read replicas spec", message)
@@ -344,6 +362,8 @@ func (r resourceReadReplicas) Create(ctx context.Context, req resource.CreateReq
 		resp.Diagnostics.AddError("Unable to read the state of the read replicas", message)
 		return
 	}
+
+	settleReadReplicaDiskIops(&resp.Diagnostics, plan.ReadReplicasInfo, readReplicas.ReadReplicasInfo)
 
 	diags := resp.State.Set(ctx, &readReplicas)
 	resp.Diagnostics.Append(diags...)
@@ -489,6 +509,15 @@ func (r resourceReadReplicas) Update(ctx context.Context, req resource.UpdateReq
 
 	apiClient := r.p.client
 
+	if message := resolveReadReplicaClouds(ctx, apiClient, accountId, projectId, &plan); message != "" {
+		resp.Diagnostics.AddError("Unable to create read replicas spec", message)
+		return
+	}
+	resp.Diagnostics.Append(checkReadReplicaDiskIops(plan.ReadReplicasInfo, state.ReadReplicasInfo)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	readReplicasSpec, readReplicasOK, message := createReadReplicasSpec(ctx, apiClient, accountId, projectId, plan)
 	if !readReplicasOK {
 		resp.Diagnostics.AddError("Unable to create read replicas spec", message)
@@ -541,6 +570,8 @@ func (r resourceReadReplicas) Update(ctx context.Context, req resource.UpdateReq
 		resp.Diagnostics.AddError("Unable to read the state of the read replicas", message)
 		return
 	}
+
+	settleReadReplicaDiskIops(&resp.Diagnostics, plan.ReadReplicasInfo, readReplicas.ReadReplicasInfo)
 
 	diags := resp.State.Set(ctx, &readReplicas)
 	resp.Diagnostics.Append(diags...)

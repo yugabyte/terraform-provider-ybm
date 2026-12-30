@@ -149,7 +149,8 @@ func TestReadReplicaRegionChanges(t *testing.T) {
 	}
 }
 
-// An existing region keeps its known values in the plan, and a new one shows them as unknown.
+// An existing region keeps its known values in the plan, except disk_iops on GCP and Azure. A new
+// one shows them as unknown.
 func TestReadReplicaPlannedValues(t *testing.T) {
 	for _, cloud := range []string{"AWS", "GCP", "AZURE"} {
 		t.Run(cloud, func(t *testing.T) {
@@ -165,8 +166,10 @@ func TestReadReplicaPlannedValues(t *testing.T) {
 				if items[0][attribute].IsKnown() {
 					t.Errorf("new region: %s is planned as %v, want unknown", attribute, items[0][attribute])
 				}
-				if !items[1][attribute].IsKnown() {
-					t.Errorf("existing region: %s is planned as unknown", attribute)
+				// The API may choose other IOPS for an existing GCP or Azure region.
+				wantKnown := attribute != "disk_iops" || cloud == "AWS"
+				if items[1][attribute].IsKnown() != wantKnown {
+					t.Errorf("existing region: %s is planned as %v, want known: %v", attribute, items[1][attribute], wantKnown)
 				}
 			}
 		})
