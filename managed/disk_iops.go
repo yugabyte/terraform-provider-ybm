@@ -33,7 +33,8 @@ func checkDiskIops(cloud, tier string, planned, current types.Int64) string {
 	return message
 }
 
-// checkReadReplicaDiskIops checks the disk IOPS of GCP and Azure read replicas. Those of AWS read
+// checkReadReplicaDiskIops checks the disk IOPS of GCP and Azure read replicas, whose clouds must be
+// resolved. Those of AWS read
 // replicas are left to the API.
 func checkReadReplicaDiskIops(planned, current []ReadReplicaInfo) diag.Diagnostics {
 	var diags diag.Diagnostics

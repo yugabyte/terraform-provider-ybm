@@ -63,29 +63,42 @@ func eachDiskKind(t *testing.T, clouds []string, test func(t *testing.T, k diskK
 
 var gcpAndAzure = []string{"GCP", "AZURE"}
 
+// iopsValues returns the disk_iops of each region of a plan or state, in order.
+func (k diskKind) iopsValues(t *testing.T, value tftypes.Value) []tftypes.Value {
+	t.Helper()
+	as := func(v tftypes.Value, target interface{}) {
+		t.Helper()
+		if err := v.As(target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var attrs map[string]tftypes.Value
+	var items, out []tftypes.Value
+	as(value, &attrs)
+	as(attrs[k.list], &items)
+	for _, item := range items {
+		var region map[string]tftypes.Value
+		as(item, &region)
+		if node, ok := region["node_config"]; ok {
+			as(node, &region)
+		}
+		out = append(out, region["disk_iops"])
+	}
+	return out
+}
+
 // stateIops returns the disk IOPS in state for each region, in order.
 func (k diskKind) stateIops(t *testing.T, state tftypes.Value) []int64 {
 	t.Helper()
-	var attrs map[string]tftypes.Value
-	var items []tftypes.Value
-	if err := state.As(&attrs); err != nil {
-		t.Fatal(err)
-	}
-	if err := attrs[k.list].As(&items); err != nil {
-		t.Fatal(err)
-	}
 	var out []int64
-	for _, item := range items {
-		var region map[string]tftypes.Value
-		_ = item.As(&region)
-		if node, ok := region["node_config"]; ok {
-			_ = node.As(&region)
-		}
-		if v := region["disk_iops"]; v.IsNull() || !v.IsKnown() {
+	for _, v := range k.iopsValues(t, state) {
+		if v.IsNull() || !v.IsKnown() {
 			t.Fatalf("disk_iops = %v, want a known value", v)
 		}
 		var iops big.Float
-		_ = region["disk_iops"].As(&iops)
+		if err := v.As(&iops); err != nil {
+			t.Fatal(err)
+		}
 		n, _ := iops.Int64()
 		out = append(out, n)
 	}
@@ -157,17 +170,8 @@ func TestDiskIopsOfARegionAddedFirst(t *testing.T) {
 		if hasErrors(p.diags) {
 			t.Fatal(diagText(p.diags))
 		}
-		var attrs map[string]tftypes.Value
-		var items []tftypes.Value
-		_ = p.planned.As(&attrs)
-		_ = attrs[k.list].As(&items)
-		var region map[string]tftypes.Value
-		_ = items[0].As(&region)
-		if node, ok := region["node_config"]; ok {
-			_ = node.As(&region)
-		}
-		if region["disk_iops"].IsKnown() {
-			t.Fatalf("disk_iops of the new region is planned as %v, want unknown", region["disk_iops"])
+		if iops := k.iopsValues(t, p.planned)[0]; iops.IsKnown() {
+			t.Fatalf("disk_iops of the new region is planned as %v, want unknown", iops)
 		}
 	})
 }
@@ -282,6 +286,43 @@ func TestDiskIopsNotEnabled(t *testing.T) {
 	})
 }
 
+// A read replica without cloud_type is in the primary cluster's cloud, whose rules apply.
+func TestDiskIopsWithoutCloudType(t *testing.T) {
+	k := diskKinds["read replicas"]
+	for _, cloud := range gcpAndAzure {
+		t.Run(cloud, func(t *testing.T) {
+			api := &fakeDiskAPI{cloud: cloud, customIops: true, newIops: iopsOf(4500)}
+			h := newTfHarnessFor(t, api)
+			config := func(regions ...diskRegion) map[string]interface{} {
+				c := k.config(cloud, regions...)
+				for _, info := range c["read_replicas_info"].([]map[string]interface{}) {
+					delete(info, "cloud_type")
+				}
+				return c
+			}
+			requireRefused := func(state tftypes.Value, c map[string]interface{}, region string) {
+				t.Helper()
+				writes := len(api.writes)
+				if _, diags := h.apply(k.resource, state, c); !strings.Contains(diagText(diags), "Invalid disk IOPS in "+region) {
+					t.Errorf("got %q", diagText(diags))
+				}
+				if len(api.writes) != writes {
+					t.Errorf("sent %s", api.lastWrite())
+				}
+			}
+			ra := diskRegion{"ra", 1, 4, 5000}
+			for _, bad := range []int{4500, 161000} {
+				requireRefused(tftypes.Value{}, config(diskRegion{"ra", 1, 4, bad}), "ra")
+			}
+			state := mustApply(t, h, k.resource, tftypes.Value{}, config(ra))
+			for _, bad := range []int{4500, 161000} {
+				requireRefused(state, config(ra, diskRegion{"rb", 1, 4, bad}), "rb")
+			}
+			k.requireIops(t, state, 5000)
+		})
+	}
+}
+
 // AWS keeps its rules: IOPS are always reported, and read replicas are checked only by the API.
 func TestDiskIopsOnAws(t *testing.T) {
 	eachDiskKind(t, []string{"AWS"}, func(t *testing.T, k diskKind, cloud string) {
@@ -298,7 +339,7 @@ func TestDiskIopsOnAws(t *testing.T) {
 		k.requireIops(t, state, 5000)
 		requirePlanNoop(t, h, k.resource, state, config)
 		if k.resource == "ybm_read_replicas" {
-			// The schema's plan modifier keeps sending the prior value.
+			// planReadReplicasByRegion plans the prior value, so it is sent again.
 			requireSent(t, api, "5000")
 			return
 		}

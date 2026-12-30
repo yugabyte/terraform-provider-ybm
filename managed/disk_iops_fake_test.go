@@ -48,7 +48,9 @@ func (f *fakeDiskAPI) recordIops(v int) {
 	f.newIops = iopsOf(v)
 	for _, list := range [][]fakeDiskRegion{f.regions, f.replicas} {
 		for i := range list {
-			list[i].iops = iopsOf(v)
+			if list[i].iops == nil {
+				list[i].iops = iopsOf(v)
+			}
 		}
 	}
 }
