@@ -27,6 +27,7 @@ import (
 
 	//"github.com/hashicorp/terraform-plugin-log/tflog"
 	retry "github.com/sethvargo/go-retry"
+	"github.com/yugabyte/terraform-provider-ybm/managed/fflags"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
 
@@ -94,7 +95,7 @@ func (r *resourceVPCPeering) Schema(_ context.Context, _ resource.SchemaRequest,
 						PlanModifiers:      []planmodifier.String{vpcPeeringCIDRPlanModifier{}},
 					},
 					"cidrs": schema.SetAttribute{
-						Description: "The CIDRs of the VPC in which the application is deployed. Required for AWS. A change updates the VPC peering in place.",
+						Description: "The CIDRs of the VPC in which the application is deployed. Required for AWS. A change updates the VPC peering in place, and needs the VPC_PEERING_UPDATE feature flag (YBM_FF_VPC_PEERING_UPDATE=true).",
 						ElementType: types.StringType,
 						Computed:    true,
 						Optional:    true,
@@ -448,6 +449,11 @@ func (m vpcPeeringCIDRPlanModifier) PlanModifyString(_ context.Context, req plan
 	}
 }
 
+// vpcPeeringCIDRsEditDisabled is the error for an edit of the CIDRs while the VPC_PEERING_UPDATE
+// feature flag is off. Update checks the flag, not the plan: a plan that also replaces the peering
+// creates a new one with the new CIDRs, and needs no edit.
+const vpcPeeringCIDRsEditDisabled = "Editing the CIDRs of a VPC peering is gated by the VPC_PEERING_UPDATE feature flag. Set YBM_FF_VPC_PEERING_UPDATE=true to enable it."
+
 // vpcPeeringStatePlanModifier plans ACTIVE for a peering whose last CIDR edit failed. The API then
 // already returns the CIDRs of the failed edit, so the config and the state agree, and without this
 // the next apply would not retry the edit. With it, the plan shows the state change, and Update
@@ -465,7 +471,8 @@ func (m vpcPeeringStatePlanModifier) MarkdownDescription(ctx context.Context) st
 }
 
 func (m vpcPeeringStatePlanModifier) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.StateValue.ValueString() != vpcPeeringStateUpdateFailed {
+	// The retry is an edit, so it needs the feature flag.
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.StateValue.ValueString() != vpcPeeringStateUpdateFailed || !fflags.IsFeatureFlagEnabled(fflags.VPCPeeringUpdate) {
 		return
 	}
 	resp.PlanValue = types.StringValue(vpcPeeringStateActive)
@@ -532,8 +539,12 @@ func (r resourceVPCPeering) Read(ctx context.Context, req resource.ReadRequest, 
 	keepCIDR(&vpc, state.ApplicationVPCInfo.CIDR)
 
 	if vpc.VPCPeeringState.ValueString() == vpcPeeringStateUpdateFailed {
+		retry := "The next apply retries it."
+		if !fflags.IsFeatureFlagEnabled(fflags.VPCPeeringUpdate) {
+			retry = "Set YBM_FF_VPC_PEERING_UPDATE=true and run terraform apply to retry it."
+		}
 		resp.Diagnostics.AddWarning("The last CIDR edit of the VPC peering failed",
-			fmt.Sprintf("The last edit of the CIDRs of VPC peering %s failed. The next apply retries it.", vpc.Name.ValueString()))
+			fmt.Sprintf("The last edit of the CIDRs of VPC peering %s failed. %s", vpc.Name.ValueString(), retry))
 	}
 
 	diags := resp.State.Set(ctx, &vpc)
@@ -583,6 +594,10 @@ func (r resourceVPCPeering) Update(ctx context.Context, req resource.UpdateReque
 	}
 
 	if !plan.ApplicationVPCInfo.CIDRs.Equal(current.ApplicationVPCInfo.CIDRs) || current.VPCPeeringState.ValueString() == vpcPeeringStateUpdateFailed {
+		if !fflags.IsFeatureFlagEnabled(fflags.VPCPeeringUpdate) {
+			resp.Diagnostics.AddAttributeError(path.Root("application_vpc_info").AtName("cidrs"), "Editing the CIDRs is disabled", vpcPeeringCIDRsEditDisabled)
+			return
+		}
 		var cidrs []string
 		resp.Diagnostics.Append(plan.ApplicationVPCInfo.CIDRs.ElementsAs(ctx, &cidrs, false)...)
 		if resp.Diagnostics.HasError() {
