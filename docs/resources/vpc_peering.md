@@ -50,6 +50,8 @@ If `cidrs` leaves out a CIDR that the peering has, the next apply removes that C
 
 ## Edit the CIDRs
 
+Editing the CIDRs needs the VPC_PEERING_UPDATE feature flag: set `YBM_FF_VPC_PEERING_UPDATE=true`. Without it, a plan that changes `cidrs` fails, and a failed edit is not retried.
+
 A change to `cidrs` edits the peering in place. The apply waits until the edit finishes. If the edit fails, the apply fails, and the next apply retries it. If the API refuses the edit, for example because editing CIDRs is not enabled for your account, the apply fails with the API's message, and the peering does not change.
 
 A CIDR that you remove from `cidrs` loses access at once. While `cidrs` is set, a CIDR added to the peering outside Terraform is removed by the next apply: add it to `cidrs` instead.
@@ -84,6 +86,6 @@ Optional:
 
 - `account_id` (String) The account ID for AWS.
 - `cidr` (String, Deprecated) Deprecated. Use cidrs.
-- `cidrs` (Set of String) The CIDRs of the VPC in which the application is deployed. Required for AWS. A change updates the VPC peering in place.
+- `cidrs` (Set of String) The CIDRs of the VPC in which the application is deployed. Required for AWS. A change updates the VPC peering in place, and needs the VPC_PEERING_UPDATE feature flag (YBM_FF_VPC_PEERING_UPDATE=true).
 - `project` (String) The project ID for GCP.
 - `region` (String) The region where the application is deployed.

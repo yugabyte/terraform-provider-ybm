@@ -27,6 +27,7 @@ import (
 
 	//"github.com/hashicorp/terraform-plugin-log/tflog"
 	retry "github.com/sethvargo/go-retry"
+	"github.com/yugabyte/terraform-provider-ybm/managed/fflags"
 	openapiclient "github.com/yugabyte/yugabytedb-managed-go-client-internal"
 )
 
@@ -94,7 +95,7 @@ func (r *resourceVPCPeering) Schema(_ context.Context, _ resource.SchemaRequest,
 						PlanModifiers:      []planmodifier.String{vpcPeeringCIDRPlanModifier{}},
 					},
 					"cidrs": schema.SetAttribute{
-						Description: "The CIDRs of the VPC in which the application is deployed. Required for AWS. A change updates the VPC peering in place.",
+						Description: "The CIDRs of the VPC in which the application is deployed. Required for AWS. A change updates the VPC peering in place, and needs the VPC_PEERING_UPDATE feature flag (YBM_FF_VPC_PEERING_UPDATE=true).",
 						ElementType: types.StringType,
 						Computed:    true,
 						Optional:    true,
@@ -102,6 +103,7 @@ func (r *resourceVPCPeering) Schema(_ context.Context, _ resource.SchemaRequest,
 							setvalidator.SizeAtLeast(1),
 							setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 						},
+						PlanModifiers: []planmodifier.Set{vpcPeeringCIDRsPlanModifier{}},
 					},
 				},
 			},
@@ -448,6 +450,33 @@ func (m vpcPeeringCIDRPlanModifier) PlanModifyString(_ context.Context, req plan
 	}
 }
 
+// vpcPeeringCIDRsEditDisabled is the error for an edit of the CIDRs while the VPC_PEERING_UPDATE
+// feature flag is off.
+const vpcPeeringCIDRsEditDisabled = "Editing the CIDRs of a VPC peering is gated by the VPC_PEERING_UPDATE feature flag. Set YBM_FF_VPC_PEERING_UPDATE=true to enable it."
+
+// vpcPeeringCIDRsPlanModifier refuses a change to cidrs while the VPC_PEERING_UPDATE feature flag
+// is off. A change that is not known at plan time is checked by Update.
+type vpcPeeringCIDRsPlanModifier struct{}
+
+var _ planmodifier.Set = vpcPeeringCIDRsPlanModifier{}
+
+func (m vpcPeeringCIDRsPlanModifier) Description(_ context.Context) string {
+	return "cidrs can change only with the VPC_PEERING_UPDATE feature flag."
+}
+
+func (m vpcPeeringCIDRsPlanModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m vpcPeeringCIDRsPlanModifier) PlanModifySet(_ context.Context, req planmodifier.SetRequest, resp *planmodifier.SetResponse) {
+	if fflags.IsFeatureFlagEnabled(fflags.VPCPeeringUpdate) || req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.PlanValue.IsUnknown() || req.StateValue.IsNull() {
+		return
+	}
+	if !req.PlanValue.Equal(req.StateValue) {
+		resp.Diagnostics.AddAttributeError(req.Path, "Editing the CIDRs is disabled", vpcPeeringCIDRsEditDisabled)
+	}
+}
+
 // vpcPeeringStatePlanModifier plans ACTIVE for a peering whose last CIDR edit failed. The API then
 // already returns the CIDRs of the failed edit, so the config and the state agree, and without this
 // the next apply would not retry the edit. With it, the plan shows the state change, and Update
@@ -465,7 +494,8 @@ func (m vpcPeeringStatePlanModifier) MarkdownDescription(ctx context.Context) st
 }
 
 func (m vpcPeeringStatePlanModifier) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.StateValue.ValueString() != vpcPeeringStateUpdateFailed {
+	// The retry is an edit, so it needs the feature flag.
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.StateValue.ValueString() != vpcPeeringStateUpdateFailed || !fflags.IsFeatureFlagEnabled(fflags.VPCPeeringUpdate) {
 		return
 	}
 	resp.PlanValue = types.StringValue(vpcPeeringStateActive)
@@ -583,6 +613,10 @@ func (r resourceVPCPeering) Update(ctx context.Context, req resource.UpdateReque
 	}
 
 	if !plan.ApplicationVPCInfo.CIDRs.Equal(current.ApplicationVPCInfo.CIDRs) || current.VPCPeeringState.ValueString() == vpcPeeringStateUpdateFailed {
+		if !fflags.IsFeatureFlagEnabled(fflags.VPCPeeringUpdate) {
+			resp.Diagnostics.AddAttributeError(path.Root("application_vpc_info").AtName("cidrs"), "Editing the CIDRs is disabled", vpcPeeringCIDRsEditDisabled)
+			return
+		}
 		var cidrs []string
 		resp.Diagnostics.Append(plan.ApplicationVPCInfo.CIDRs.ElementsAs(ctx, &cidrs, false)...)
 		if resp.Diagnostics.HasError() {

@@ -520,6 +520,7 @@ func TestVPCPeeringCIDRsOrderPlansNoChange(t *testing.T) {
 // A change to cidrs edits the peering in place, and the refreshed peering then plans no change.
 // cidr stays the same while the peering still has it, else it is the first CIDR the API returns.
 func TestVPCPeeringEditCIDRs(t *testing.T) {
+	enableCIDREdit(t)
 	for name, tc := range map[string]struct {
 		from, to map[string]interface{}
 		// wantSent are the CIDRs of the edit request, in any order.
@@ -586,6 +587,7 @@ func stateAttr(t *testing.T, state tftypes.Value, name string) tftypes.Value {
 
 // With cidrs configured, a CIDR added outside Terraform is removed in place by the next apply.
 func TestVPCPeeringCIDRAddedOutsideTerraformIsRemoved(t *testing.T) {
+	enableCIDREdit(t)
 	h, fake := newPeeringHarness(t)
 	config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}})
 	state := createPeering(t, h, config)
@@ -616,6 +618,7 @@ func TestVPCPeeringCIDRCannotChange(t *testing.T) {
 // A change to cidrs is an update on every cloud. On GCP the API refuses the edit: the apply fails
 // with its message, and the peering and the state do not change.
 func TestVPCPeeringGCPEditRefusedByAPI(t *testing.T) {
+	enableCIDREdit(t)
 	h, fake := newPeeringHarness(t)
 	prior := createPeering(t, h, gcpPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
 	config := gcpPeeringConfig(map[string]interface{}{"cidrs": []string{"10.2.0.0/16"}})
@@ -667,6 +670,7 @@ func TestVPCPeeringOtherChangeReplaces(t *testing.T) {
 // A failed edit fails the apply and keeps the state. The next refresh reads the peering as
 // UPDATE_FAILED, with a warning, and the next plan retries the edit, in place.
 func TestVPCPeeringFailedEditRetries(t *testing.T) {
+	enableCIDREdit(t)
 	h, fake := newPeeringHarness(t)
 	prior := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
 	config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}})
@@ -713,6 +717,7 @@ func TestVPCPeeringFailedEditRetries(t *testing.T) {
 
 // A retry keeps the cidr of the peering, whatever CIDR the API returns first after the edit.
 func TestVPCPeeringRetryKeepsCIDR(t *testing.T) {
+	enableCIDREdit(t)
 	h, fake := newPeeringHarness(t)
 	config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}})
 	state := createPeering(t, h, config)
@@ -732,6 +737,7 @@ func TestVPCPeeringRetryKeepsCIDR(t *testing.T) {
 // The API's answers to an edit: a refusal fails the apply with the API's error and keeps the
 // state, a busy cluster is retried, and CIDRs that someone else set already are no error.
 func TestVPCPeeringEditAnswers(t *testing.T) {
+	enableCIDREdit(t)
 	for name, tc := range map[string]struct {
 		replies []fakeEditReply
 		// wantErr is in the error of the apply, or empty when the apply works.
@@ -772,6 +778,7 @@ func TestVPCPeeringEditAnswers(t *testing.T) {
 // An apply waits for an edit made outside Terraform to finish before it edits the peering, and a
 // destroy waits for it before it deletes the peering, which the API refuses while it is UPDATING.
 func TestVPCPeeringWaitsForOutsideEdit(t *testing.T) {
+	enableCIDREdit(t)
 	t.Run("update", func(t *testing.T) {
 		h, fake := newPeeringHarness(t)
 		prior := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
@@ -798,6 +805,73 @@ func TestVPCPeeringWaitsForOutsideEdit(t *testing.T) {
 		}
 		if fake.conflicts != 0 {
 			t.Errorf("the destroy deleted the peering while it was UPDATING")
+		}
+	})
+}
+
+// enableCIDREdit turns on the VPC_PEERING_UPDATE feature flag for the test.
+func enableCIDREdit(t *testing.T) {
+	t.Setenv("YBM_FF_VPC_PEERING_UPDATE", "true")
+}
+
+// Without the VPC_PEERING_UPDATE feature flag, a change to cidrs fails the plan, a failed edit is
+// not retried, and an edit that reaches the apply fails before it calls the API. A config with the
+// CIDRs the peering already has still plans no change.
+func TestVPCPeeringEditNeedsFeatureFlag(t *testing.T) {
+	t.Run("cidrs change", func(t *testing.T) {
+		h, fake := newPeeringHarness(t)
+		prior := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
+		config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}})
+		p := h.plan(testPeeringResource, prior, config)
+		if !strings.Contains(diagText(p.diags), "YBM_FF_VPC_PEERING_UPDATE=true") {
+			t.Errorf("got %s, want the plan to fail", diagText(p.diags))
+		}
+		if len(fake.edits) != 0 {
+			t.Errorf("the edits are %v, want none", fake.edits)
+		}
+		requireNoChange(t, h, prior, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
+	})
+
+	t.Run("failed edit", func(t *testing.T) {
+		enableCIDREdit(t)
+		h, fake := newPeeringHarness(t)
+		prior := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
+		config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}})
+		fake.failEdits = 1
+		failed, _ := h.apply(testPeeringResource, prior, config)
+		refreshed := h.read(testPeeringResource, failed)
+		if got := stringOf(t, stateAttr(t, refreshed, "vpc_peering_state")); got != vpcPeeringStateUpdateFailed {
+			t.Fatalf("vpc_peering_state is %s, want UPDATE_FAILED", got)
+		}
+
+		t.Setenv("YBM_FF_VPC_PEERING_UPDATE", "false")
+		requireNoChange(t, h, refreshed, config)
+	})
+
+	t.Run("apply", func(t *testing.T) {
+		enableCIDREdit(t)
+		h, fake := newPeeringHarness(t)
+		prior := createPeering(t, h, awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16"}}))
+		config := awsPeeringConfig(map[string]interface{}{"cidrs": []string{"10.0.0.0/16", "10.1.0.0/16"}})
+		p := h.plan(testPeeringResource, prior, config)
+		if hasErrors(p.diags) {
+			t.Fatalf("plan: %s", diagText(p.diags))
+		}
+
+		t.Setenv("YBM_FF_VPC_PEERING_UPDATE", "false")
+		typ := h.resourceType(testPeeringResource)
+		resp, err := h.srv.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
+			TypeName: testPeeringResource, PriorState: dynamic(t, typ, prior), PlannedState: dynamic(t, typ, p.planned),
+			Config: dynamic(t, typ, tfObject(t, typ, config)), PlannedPrivate: p.private,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(diagText(resp.Diagnostics), "YBM_FF_VPC_PEERING_UPDATE=true") {
+			t.Errorf("got %s, want the apply to fail", diagText(resp.Diagnostics))
+		}
+		if len(fake.edits) != 0 {
+			t.Errorf("the edits are %v, want none", fake.edits)
 		}
 	})
 }
