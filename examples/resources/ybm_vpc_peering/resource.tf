@@ -8,7 +8,7 @@ resource "ybm_vpc_peering" "example_vpc_peering" {
     account_id = "example_account_id"
     region     = "us-west1"
     vpc_id     = "application_vpc_id"
-    cidr       = "example_cidr"
+    cidrs      = ["example_cidr_1", "example_cidr_2"]
   }
 }
 
